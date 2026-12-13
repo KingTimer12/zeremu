@@ -20,6 +20,7 @@ const EE_BASES: [u32; 10] = [
     0x1000_D400,
 ];
 
+pub(crate) const EE_VIF0: usize = 0;
 pub(crate) const EE_VIF1: usize = 1;
 pub(crate) const EE_GIF: usize = 2;
 pub(crate) const EE_SIF0: usize = 5;
@@ -401,9 +402,9 @@ impl Bus {
             }
             EE_SIF1 => self.sif1_ee_transfer(),
             EE_SPR_FROM | EE_SPR_TO => self.spr_transfer(ch),
-            EE_VIF1 => {
-                let words = self.source_words(EE_VIF1, true);
-                self.vif1_feed(&words);
+            EE_VIF0 | EE_VIF1 => {
+                let words = self.source_words(ch, true);
+                self.vif_feed(ch, &words);
                 self.ee_dma_finish(ch);
             }
             EE_GIF => {

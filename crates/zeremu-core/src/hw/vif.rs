@@ -1,13 +1,16 @@
-//! VIF1: decodifica os códigos VIF que chegam pelo DMA 1 (ou pela FIFO em 0x10005000).
+//! VIF0 e VIF1: decodificam os códigos VIF que chegam pelos DMA 0 e 1 (ou pelas FIFOs em
+//! 0x10004000 e 0x10005000).
 //!
-//! DIRECT/DIRECTHL repassam dados ao GIF (PATH2); UNPACK descompacta vetores na memória de
-//! dados do VU1; MPG carrega microprograma; MSCAL/MSCNT disparam o VU1.
+//! UNPACK descompacta vetores na memória de dados do VU; MPG carrega microprograma;
+//! MSCAL/MSCNT disparam o VU. Só o VIF1 tem DIRECT/DIRECTHL (dados ao GIF pelo PATH2) e
+//! buffer duplo (BASE/OFFSET).
 
 use crate::bus::Bus;
 
 /// Deslocamentos dentro da área do VU no barramento.
 const VU0_DATA: usize = 0x4000;
 const VU0_SIZE: usize = 0x1000;
+const VU0_CODE: usize = 0;
 pub(crate) const VU1_CODE: usize = 0x8000;
 pub(crate) const VU1_DATA: usize = 0xC000;
 const VU1_CODE_SIZE: usize = 0x4000;
@@ -61,28 +64,52 @@ fn unpack_words(cmd: u32, num: u32, cl: u32, wl: u32) -> usize {
     (inputs * bits).div_ceil(32) as usize
 }
 
+/// Memória de código e de dados (início, tamanho) do VU de cada VIF.
+const fn vu_mem(u: usize) -> ((usize, usize), (usize, usize)) {
+    if u == 0 {
+        ((VU0_CODE, VU0_SIZE), (VU0_DATA, VU0_SIZE))
+    } else {
+        ((VU1_CODE, VU1_CODE_SIZE), (VU1_DATA, VU1_DATA_SIZE))
+    }
+}
+
+impl super::Hw {
+    pub(crate) fn vif(&mut self, u: usize) -> &mut Vif {
+        if u == 0 {
+            &mut self.vif0
+        } else {
+            &mut self.vif1
+        }
+    }
+}
+
 impl Bus {
     /// Recebe palavras para o VIF1 (DMA ou FIFO).
     pub(crate) fn vif1_feed(&mut self, words: &[u32]) {
+        self.vif_feed(1, words);
+    }
+
+    /// Recebe palavras para o VIF `u` (0 ou 1).
+    pub(crate) fn vif_feed(&mut self, u: usize, words: &[u32]) {
         for &w in words {
-            let v = &mut self.hw.vif1;
+            let v = self.hw.vif(u);
             if v.need > 0 {
                 v.buf.push(w);
                 v.need -= 1;
                 if v.need == 0 {
-                    self.vif1_run();
+                    self.vif_run(u);
                 }
                 continue;
             }
-            self.vif1_command(w);
+            self.vif_command(u, w);
         }
     }
 
-    fn vif1_command(&mut self, w: u32) {
+    fn vif_command(&mut self, u: usize, w: u32) {
         let cmd = (w >> 24) & 0x7F;
         let imm = w & 0xFFFF;
         let num = (w >> 16) & 0xFF;
-        let v = &mut self.hw.vif1;
+        let v = self.hw.vif(u);
         if v.cmds.is_empty() {
             v.cmds = vec![0; 128];
         }
@@ -109,13 +136,18 @@ impl Bus {
             0x10 | 0x11 | 0x13 => {}
             0x14 | 0x15 | 0x17 => {
                 let addr = if cmd == 0x17 { None } else { Some(imm * 8) };
-                let v = &mut self.hw.vif1;
+                let v = self.hw.vif(u);
                 v.mscals += 1;
                 v.top = v.tops;
                 v.itop = v.itops;
-                v.dbf = !v.dbf;
-                v.tops = if v.dbf { v.base + v.ofst } else { v.base };
-                self.vu1_start(addr);
+                if u == 0 {
+                    // O VU0 é do EE: a máquina o dispara no próximo passo do hardware.
+                    self.hw.vu0_start = Some(addr);
+                } else {
+                    v.dbf = !v.dbf;
+                    v.tops = if v.dbf { v.base + v.ofst } else { v.base };
+                    self.vu1_start(addr);
+                }
             }
             0x20 => v.need = 1,
             0x30 | 0x31 => v.need = 4,
@@ -127,31 +159,32 @@ impl Bus {
             }
             _ => {}
         }
-        if self.hw.vif1.need == 0 && matches!(cmd, 0x60..=0x7F) {
-            self.vif1_run();
+        if self.hw.vif(u).need == 0 && matches!(cmd, 0x60..=0x7F) {
+            self.vif_run(u);
         }
     }
 
     /// Executa o comando atual com todos os dados recebidos.
-    fn vif1_run(&mut self) {
-        let code = self.hw.vif1.code;
+    fn vif_run(&mut self, u: usize) {
+        let code = self.hw.vif(u).code;
         let cmd = (code >> 24) & 0x7F;
         let imm = code & 0xFFFF;
-        let buf = std::mem::take(&mut self.hw.vif1.buf);
+        let buf = std::mem::take(&mut self.hw.vif(u).buf);
+        let ((code_base, code_size), _) = vu_mem(u);
         match cmd {
-            0x20 => self.hw.vif1.mask = buf[0],
-            0x30 => self.hw.vif1.row.copy_from_slice(&buf[..4]),
-            0x31 => self.hw.vif1.col.copy_from_slice(&buf[..4]),
+            0x20 => self.hw.vif(u).mask = buf[0],
+            0x30 => self.hw.vif(u).row.copy_from_slice(&buf[..4]),
+            0x31 => self.hw.vif(u).col.copy_from_slice(&buf[..4]),
             0x4A => {
-                self.hw.vif1.mpgs += 1;
-                let mut a = (imm as usize * 8) % VU1_CODE_SIZE;
+                self.hw.vif(u).mpgs += 1;
+                let mut a = (imm as usize * 8) % code_size;
                 for w in &buf {
-                    let o = VU1_CODE + a;
+                    let o = code_base + a;
                     self.vu[o..o + 4].copy_from_slice(&w.to_le_bytes());
-                    a = (a + 4) % VU1_CODE_SIZE;
+                    a = (a + 4) % code_size;
                 }
             }
-            0x50 | 0x51 => {
+            0x50 | 0x51 if u == 1 => {
                 for q in buf.as_chunks::<4>().0 {
                     let v = q
                         .iter()
@@ -162,15 +195,17 @@ impl Bus {
                 }
                 self.gs_irq();
             }
-            0x60..=0x7F => self.vif1_unpack(code, &buf),
+            0x60..=0x7F => self.vif_unpack(u, code, &buf),
             _ => {}
         }
-        self.hw.vif1.buf = buf;
-        self.hw.vif1.buf.clear();
+        let v = self.hw.vif(u);
+        v.buf = buf;
+        v.buf.clear();
     }
 
-    fn vif1_unpack(&mut self, code: u32, data: &[u32]) {
-        let v = &mut self.hw.vif1;
+    fn vif_unpack(&mut self, u: usize, code: u32, data: &[u32]) {
+        let (_, (data_base, data_size)) = vu_mem(u);
+        let v = self.hw.vif(u);
         v.unpacks += 1;
         let cmd = (code >> 24) & 0x7F;
         let vn = (cmd >> 2) & 3;
@@ -263,7 +298,7 @@ impl Bus {
         }
         v.row = row;
         for (dst, res) in out {
-            let base = VU1_DATA + ((dst as usize * 16) % VU1_DATA_SIZE);
+            let base = data_base + ((dst as usize * 16) % data_size);
             for (k, r) in res.iter().enumerate() {
                 if let Some(x) = r {
                     let o = base + k * 4;
@@ -330,6 +365,30 @@ mod tests {
             u32::from_le_bytes(bus.vu[o..o + 4].try_into().unwrap())
         };
         assert_eq!([at(3, 0), at(3, 3), at(4, 0), at(4, 3)], [1, 4, 5, 8]);
+    }
+
+    #[test]
+    fn vif0_loads_vu0_code_and_data_and_queues_mscal() {
+        let mut bus = Bus::new();
+        // MPG 1 instrução em 0, STCYCL 1/1, UNPACK V4-32 num=1 addr=2, MSCAL 0
+        let words = [
+            0x4A01_0000,
+            0xAAAA_AAAA,
+            0xBBBB_BBBB,
+            0x0100_0101,
+            0x6C01_0002,
+            9,
+            8,
+            7,
+            6,
+            0x1400_0000,
+        ];
+        bus.vif_feed(0, &words);
+        let w = |o: usize| u32::from_le_bytes(bus.vu[o..o + 4].try_into().unwrap());
+        assert_eq!((w(VU0_CODE), w(VU0_CODE + 4)), (0xAAAA_AAAA, 0xBBBB_BBBB));
+        assert_eq!(w(VU0_DATA + 2 * 16), 9);
+        assert_eq!(w(VU1_DATA + 2 * 16), 0, "não vaza para o VU1");
+        assert_eq!(bus.hw.vu0_start, Some(Some(0)));
     }
 
     #[test]

@@ -60,7 +60,10 @@ pub(crate) struct Hw {
     mch_drd: u32,
     rdram_sdevid: u32,
     pub gs: crate::gs::Gs,
+    pub(crate) vif0: vif::Vif,
     pub(crate) vif1: vif::Vif,
+    /// MSCAL/MSCNT do VIF0 esperando a máquina rodar o VU0 (`Some(None)` = continua do PC).
+    pub(crate) vu0_start: Option<Option<u32>>,
     pub vu1: crate::vu::Vu,
     /// Palavras escritas na FIFO do GIF (0x10006000) esperando completar um quadword.
     gif_fifo: [u32; 4],
@@ -212,6 +215,13 @@ impl Bus {
             0x1200_0000..0x1200_2000 => {
                 hw.gs.priv_write(a, v);
                 self.gs_irq();
+            }
+            0x1000_4000..0x1000_4010 => {
+                hw.vif0.fifo[((a >> 2) & 3) as usize] = v;
+                if a & 0xF == 0xC {
+                    let f = hw.vif0.fifo;
+                    self.vif_feed(0, &f);
+                }
             }
             0x1000_5000..0x1000_5010 => {
                 hw.vif1.fifo[((a >> 2) & 3) as usize] = v;
