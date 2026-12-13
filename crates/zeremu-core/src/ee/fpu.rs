@@ -68,7 +68,28 @@ impl Cpu {
                 0x05 => self.set_f(fd, self.f(fs).abs()),
                 0x06 => self.fpr[fd] = self.fpr[fs],
                 0x07 => self.set_f(fd, -self.f(fs)),
+                0x16 => {
+                    // rsqrt: fs / sqrt(|ft|); divisão por zero satura como no div.
+                    let d = self.f(ft).abs().sqrt();
+                    self.set_f(
+                        fd,
+                        if d == 0.0 {
+                            MAX.copysign(self.f(fs))
+                        } else {
+                            self.f(fs) / d
+                        },
+                    );
+                }
                 0x18 => self.acc = (self.f(fs) + self.f(ft)).to_bits(), // adda
+                0x19 => self.acc = (self.f(fs) - self.f(ft)).to_bits(), // suba
+                0x1E => {
+                    // madda
+                    self.acc = (f32::from_bits(self.acc) + self.f(fs) * self.f(ft)).to_bits();
+                }
+                0x1F => {
+                    // msuba
+                    self.acc = (f32::from_bits(self.acc) - self.f(fs) * self.f(ft)).to_bits();
+                }
                 0x1A => self.acc = (self.f(fs) * self.f(ft)).to_bits(), // mula
                 0x1C => self.set_f(fd, f32::from_bits(self.acc) + self.f(fs) * self.f(ft)), // madd
                 0x1D => self.set_f(fd, f32::from_bits(self.acc) - self.f(fs) * self.f(ft)), // msub
