@@ -36,7 +36,7 @@ pub(crate) struct Tty {
 }
 
 impl Tty {
-    fn push(&mut self, b: u8) {
+    pub(crate) fn push(&mut self, b: u8) {
         // Evita crescer sem limite se ninguém ler.
         if self.buf.len() < 1 << 20 {
             self.buf.push(b);

@@ -128,6 +128,41 @@ impl Iop {
         }
     }
 
+    /// Copia para o TTY do IOP o que os módulos escrevem na saída padrão.
+    ///
+    /// Num console de varejo o `printf` do IOP vai para um dispositivo que não sai em lugar
+    /// nenhum; aqui o stub de import `ioman` nº 7 (`write`) com `fd` 1 ou 2 é interceptado.
+    /// Um stub é `j alvo` seguido de `addiu $0, $0, índice`, dentro de uma tabela que começa
+    /// com 0x41E00000 e tem o nome da biblioteca 12 bytes depois.
+    fn capture_stdout(&self, pc: u32, bus: &mut Bus) {
+        const STUB_WRITE: u32 = 0x2400_0007;
+        const IMPORT_MAGIC: u32 = 0x41E0_0000;
+        let fd = self.gpr[4];
+        if !(1..=2).contains(&fd) || bus.iop_ram32(pc.wrapping_add(4)) != STUB_WRITE {
+            return;
+        }
+        let Some(table) = (1..64u32)
+            .map(|k| pc.wrapping_sub(4 * k))
+            .find(|&a| bus.iop_ram32(a) == IMPORT_MAGIC)
+        else {
+            return;
+        };
+        let name = [bus.iop_ram32(table + 12), bus.iop_ram32(table + 16)];
+        if name
+            != [
+                u32::from_le_bytes(*b"ioma"),
+                u32::from_le_bytes(*b"n\0\0\0"),
+            ]
+        {
+            return;
+        }
+        let (buf, len) = (self.gpr[5], self.gpr[6].min(4096));
+        for i in 0..len {
+            let b = bus.iop_read8(buf.wrapping_add(i));
+            bus.hw.iop_tty.push(b);
+        }
+    }
+
     /// Executa uma instrução.
     ///
     /// # Errors
@@ -137,6 +172,9 @@ impl Iop {
         self.cur_pc = pc;
         self.cur_slot = std::mem::take(&mut self.in_slot);
         let op = bus.iop_read32(pc);
+        if op >> 26 == 2 {
+            self.capture_stdout(pc, bus);
+        }
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         self.cycles += 1;
