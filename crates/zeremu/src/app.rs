@@ -187,10 +187,12 @@ impl Zeremu {
             LogLevel::Info,
             &format!("iniciando {} ({})", game.title, game.serial),
         );
-        let (g, c) = (game.clone(), cancel.clone());
+        let console = emu::Console::default();
+        let (g, c, con) = (game.clone(), cancel.clone(), console.clone());
         cx.spawn(
-            move || emu::run(&g, bios, &c),
+            move || emu::run(&g, bios, &c, &con),
             |v: &mut Zeremu, out: emu::Outcome, cx| {
+                v.drain_console();
                 v.session = None;
                 for d in &out.detail {
                     v.log.push(LogLevel::Info, d);
@@ -214,7 +216,11 @@ impl Zeremu {
                 cx.notify();
             },
         );
-        self.session = Some(Session { game, cancel });
+        self.session = Some(Session {
+            game,
+            cancel,
+            console,
+        });
         cx.notify();
     }
 
@@ -233,7 +239,26 @@ impl Zeremu {
     }
 
     /// Chamado pela thread de tick: lê os controles e aplica a navegação por gamepad.
+    /// Passa para o registro o texto que o console emulado escreveu.
+    fn drain_console(&mut self) -> bool {
+        let Some(s) = &self.session else {
+            return false;
+        };
+        let lines = s
+            .console
+            .lock()
+            .map(|mut c| std::mem::take(&mut *c))
+            .unwrap_or_default();
+        for l in &lines {
+            self.log.push(LogLevel::Info, l);
+        }
+        !lines.is_empty()
+    }
+
     pub fn tick(&mut self, cx: &mut EventCx) {
+        if self.drain_console() {
+            cx.notify();
+        }
         let Some(input) = self.input.as_mut() else {
             return;
         };

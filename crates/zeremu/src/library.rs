@@ -268,7 +268,7 @@ fn details(v: &Zeremu, cx: &mut RenderCx<'_, Zeremu>) -> Element<Zeremu> {
         );
     }
     panel.child(
-        text("Núcleo experimental: executa o EE (R5900) sem vídeo, áudio nem IOP. Detalhes no Registro.")
+        text("Núcleo experimental: com BIOS liga o console (EE + IOP) até o menu, ainda sem vídeo nem áudio. Detalhes no Registro.")
             .text_size(11.0)
             .text_color(t.muted_foreground),
     )

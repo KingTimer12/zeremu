@@ -1,12 +1,22 @@
 //! Sessão de emulação: roda o núcleo numa thread do pool e devolve um resumo para a UI.
+//!
+//! Com BIOS configurada, liga o console de verdade (EE + IOP) com o disco na bandeja e roda até
+//! o usuário parar; o texto que o console escreve vai para o registro. Sem BIOS, carrega o ELF
+//! do jogo direto na RAM (modo HLE, para testes).
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeremu_core::ee::{GPR_NAMES, Trap};
 use zeremu_core::elf::Elf;
-use zeremu_core::{GameInfo, Machine, StopReason};
+use zeremu_core::{BiosInfo, GameInfo, IsoFile, Machine, StopReason};
+
+/// Instruções do EE por fatia no modo BIOS (entre leituras do console e do cancelamento).
+const BIOS_SLICE: u64 = 5_000_000;
+
+/// Linhas de texto do console emulado esperando a UI.
+pub type Console = Arc<Mutex<Vec<String>>>;
 
 /// Limite de instruções por sessão enquanto não há vídeo nem temporização real.
 pub const MAX_STEPS: u64 = 200_000_000;
@@ -16,6 +26,7 @@ pub const MAX_STEPS: u64 = 200_000_000;
 pub struct Session {
     pub game: GameInfo,
     pub cancel: Arc<AtomicBool>,
+    pub console: Console,
 }
 
 /// Resultado entregue à UI.
@@ -29,10 +40,149 @@ pub struct Outcome {
     pub ok: bool,
 }
 
-/// Carrega o ELF do disco, opcionalmente a BIOS, e executa até parar.
-pub fn run(game: &GameInfo, bios: Option<PathBuf>, cancel: &AtomicBool) -> Outcome {
+/// Junta bytes do console em linhas completas, com o nome do processador na frente.
+#[derive(Default)]
+struct LineSplitter {
+    partial: String,
+}
+
+impl LineSplitter {
+    fn feed(&mut self, who: &str, text: &str, out: &mut Vec<String>) {
+        self.partial.push_str(text);
+        while let Some(i) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=i).collect();
+            let line = line.trim_end();
+            if !line.is_empty() {
+                out.push(format!("{who}: {line}"));
+            }
+        }
+    }
+}
+
+/// NVRAM ao lado da BIOS (`scph39001.NVM` para `scph39001.bin`), se existir.
+fn find_nvm(bios: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    ["NVM", "nvm"].iter().find_map(|ext| {
+        let p = bios.with_extension(ext);
+        std::fs::read(&p).ok().map(|d| (p, d))
+    })
+}
+
+/// Liga o console pela BIOS com o disco na bandeja e roda até o usuário parar.
+fn run_bios(
+    game: &GameInfo,
+    info: &BiosInfo,
+    rom: &[u8],
+    bios_path: &Path,
+    cancel: &AtomicBool,
+    console: &Mutex<Vec<String>>,
+    mut detail: Vec<String>,
+) -> Outcome {
+    let started = Instant::now();
+    let mut m = Machine::new();
+    m.load_bios(rom);
+    match find_nvm(bios_path) {
+        Some((p, d)) => {
+            m.load_nvm(&d);
+            detail.push(format!("NVRAM {} carregada", p.display()));
+        }
+        None => detail.push("sem NVRAM ao lado da BIOS; usando uma vazia".to_owned()),
+    }
+    match std::fs::File::open(&game.path) {
+        Ok(f) => m.insert_disc(Box::new(IsoFile(f))),
+        Err(e) => detail.push(format!("disco não inserido: {e}")),
+    }
+    m.boot_bios(info.region == "Europa");
+    let (mut ee, mut iop) = (LineSplitter::default(), LineSplitter::default());
+    let mut executed = 0;
+    let r = loop {
+        let r = m.run(BIOS_SLICE, cancel);
+        executed += r.executed;
+        let (e, i) = m.take_tty();
+        let mut lines = Vec::new();
+        ee.feed("EE", &e, &mut lines);
+        iop.feed("IOP", &i, &mut lines);
+        if !lines.is_empty()
+            && let Ok(mut c) = console.lock()
+        {
+            c.extend(lines);
+        }
+        if r.stop != StopReason::StepLimit {
+            break r;
+        }
+    };
+    let elapsed = started.elapsed();
+    let mips = executed as f64 / elapsed.as_secs_f64().max(1e-6) / 1e6;
+    detail.push(format!(
+        "{executed} instruções do EE em {:.1} s ({mips:.1} MIPS), {} quadros, {} syscalls",
+        elapsed.as_secs_f64(),
+        r.frames,
+        r.syscalls
+    ));
+    detail.push(format!(
+        "parou com EE em {:#010x} e IOP em {:#010x}; {}{} registradores de E/S ainda sem emulação (SPU2, VIF, IPU...)",
+        r.pc,
+        r.iop_pc,
+        m.bus.unknown_io.len(),
+        if m.bus.unknown_io.len() >= 512 { "+" } else { "" }
+    ));
+    let (summary, ok) = describe(r.stop);
+    Outcome {
+        serial: game.serial.clone(),
+        executed,
+        elapsed,
+        summary,
+        detail,
+        ok,
+    }
+}
+
+fn describe(stop: StopReason) -> (String, bool) {
+    match stop {
+        StopReason::StepLimit => (format!("limite de {MAX_STEPS} instruções atingido"), true),
+        StopReason::Cancelled | StopReason::Breakpoint => ("parado pelo usuário".to_owned(), true),
+        StopReason::Trap(Trap::Syscall { pc, number }) => (
+            format!("syscall {number:#x} em {pc:#010x} ainda não emulada (use uma BIOS)"),
+            false,
+        ),
+        StopReason::Trap(Trap::Unimplemented { pc, opcode }) => (
+            format!("instrução {opcode:#010x} do EE em {pc:#010x} ainda não emulada"),
+            false,
+        ),
+        StopReason::Iop(t) => (
+            format!(
+                "instrução {:#010x} do IOP em {:#010x} ainda não emulada",
+                t.opcode, t.pc
+            ),
+            false,
+        ),
+        StopReason::Trap(Trap::Break { pc }) => (format!("break em {pc:#010x}"), false),
+        StopReason::Trap(Trap::Overflow { pc }) => {
+            (format!("overflow aritmético em {pc:#010x}"), false)
+        }
+    }
+}
+
+/// Executa o jogo: pela BIOS se houver uma válida, senão pelo ELF direto.
+pub fn run(
+    game: &GameInfo,
+    bios: Option<PathBuf>,
+    cancel: &AtomicBool,
+    console: &Mutex<Vec<String>>,
+) -> Outcome {
     let started = Instant::now();
     let mut detail = Vec::new();
+    if let Some(p) = &bios {
+        match BiosInfo::from_file(p) {
+            Ok((info, rom)) => {
+                detail.push(format!(
+                    "BIOS {} ({}) carregada; ligando o console com o disco na bandeja",
+                    info.version, info.region
+                ));
+                return run_bios(game, &info, &rom, p, cancel, console, detail);
+            }
+            Err(e) => detail.push(format!("BIOS ignorada: {e}")),
+        }
+    }
     let fail = |summary: String, detail: Vec<String>| Outcome {
         serial: game.serial.clone(),
         executed: 0,
@@ -55,15 +205,6 @@ pub fn run(game: &GameInfo, bios: Option<PathBuf>, cancel: &AtomicBool) -> Outco
         Err(e) => return fail(format!("ELF inválido: {e}"), detail),
     };
     let mut m = Machine::new();
-    if let Some(p) = bios {
-        match zeremu_core::BiosInfo::from_file(&p) {
-            Ok((info, rom)) => {
-                m.load_bios(&rom);
-                detail.push(format!("BIOS {} ({}) carregada", info.version, info.region));
-            }
-            Err(e) => detail.push(format!("BIOS ignorada: {e}")),
-        }
-    }
     m.boot_elf(&elf);
     detail.push(format!(
         "ELF {} carregado, entrada {:#010x}, {} segmentos",
@@ -89,22 +230,7 @@ pub fn run(game: &GameInfo, bios: Option<PathBuf>, cancel: &AtomicBool) -> Outco
         .map(|&i| format!("{}={:#x}", GPR_NAMES[i], m.cpu.r(i) as u32))
         .collect();
     detail.push(format!("registradores: {}", regs.join(" ")));
-    let (summary, ok) = match r.stop {
-        StopReason::StepLimit => (format!("limite de {MAX_STEPS} instruções atingido"), true),
-        StopReason::Cancelled => ("parado pelo usuário".to_owned(), true),
-        StopReason::Trap(Trap::Syscall { pc, number }) => (
-            format!("syscall {number:#x} em {pc:#010x} ainda não emulada (precisa do IOP/kernel)"),
-            false,
-        ),
-        StopReason::Trap(Trap::Unimplemented { pc, opcode }) => (
-            format!("instrução {opcode:#010x} em {pc:#010x} ainda não emulada"),
-            false,
-        ),
-        StopReason::Trap(Trap::Break { pc }) => (format!("break em {pc:#010x}"), false),
-        StopReason::Trap(Trap::Overflow { pc }) => {
-            (format!("overflow aritmético em {pc:#010x}"), false)
-        }
-    };
+    let (summary, ok) = describe(r.stop);
     Outcome {
         serial: game.serial.clone(),
         executed: r.executed,
@@ -112,5 +238,36 @@ pub fn run(game: &GameInfo, bios: Option<PathBuf>, cancel: &AtomicBool) -> Outco
         summary,
         detail,
         ok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "precisa de ZEREMU_BIOS e ZEREMU_ROMS"]
+    fn bios_session_streams_console_and_stops() {
+        let bios = PathBuf::from(std::env::var("ZEREMU_BIOS").expect("ZEREMU_BIOS"));
+        let roms = std::env::var("ZEREMU_ROMS").expect("ZEREMU_ROMS");
+        let (games, _) = zeremu_core::disc::scan_dir(Path::new(&roms));
+        let game = games.first().expect("algum jogo");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(4));
+                c.store(true, std::sync::atomic::Ordering::Relaxed);
+            })
+        };
+        let console = Mutex::new(Vec::new());
+        let out = run(game, Some(bios), &cancel, &console);
+        stopper.join().expect("thread");
+        let lines = console.into_inner().expect("lock");
+        for l in out.detail.iter().chain(&lines) {
+            eprintln!("{l}");
+        }
+        assert!(out.ok, "{}", out.summary);
+        assert!(lines.iter().any(|l| l.contains("Initialize Done")));
     }
 }

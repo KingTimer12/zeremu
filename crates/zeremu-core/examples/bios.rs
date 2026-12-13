@@ -1,0 +1,139 @@
+//! Liga o console pela BIOS e mostra o console de texto:
+//! `cargo run --release -p zeremu-core --example bios -- <bios.bin> [milhões de instruções] [nvm]`.
+use std::sync::atomic::AtomicBool;
+use zeremu_core::Machine;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().ok_or("uso: bios <bios.bin> [milhões] [nvm]")?;
+    let millions: u64 = args.next().map_or(Ok(200), |s| s.parse())?;
+    let rom = std::fs::read(&path)?;
+    let mut m = Machine::new();
+    m.load_bios(&rom);
+    if let Some(nvm) = args.next() {
+        m.load_nvm(&std::fs::read(nvm)?);
+    }
+    if let Some(iso) = args.next() {
+        m.insert_disc(Box::new(zeremu_core::IsoFile(std::fs::File::open(iso)?)));
+    }
+    let info = zeremu_core::BiosInfo::identify(&rom)?;
+    println!("BIOS {} ({}) {}", info.version, info.region, info.date);
+    m.boot_bios(false);
+    m.break_on_syscall = std::env::var("ZEREMU_BREAK_SYSCALL")
+        .ok()
+        .and_then(|v| u32::from_str_radix(&v, 16).ok());
+    m.break_at_pc = std::env::var("ZEREMU_BREAK_PC")
+        .ok()
+        .and_then(|v| u32::from_str_radix(&v, 16).ok());
+    let cancel = AtomicBool::new(false);
+    let t = std::time::Instant::now();
+    let mut total = 0;
+    while total < millions {
+        let r = m.run(1_000_000, &cancel);
+        total += 1;
+        let (ee, iop) = m.take_tty();
+        if !ee.is_empty() {
+            print!("{ee}");
+        }
+        if !iop.is_empty() {
+            print!("{iop}");
+        }
+        if total % 50 == 0 || r.stop != zeremu_core::StopReason::StepLimit {
+            println!(
+                "-- {total}M: EE {:#010x} IOP {:#010x} quadros {} syscalls {} ({:.1}s) {:?}",
+                r.pc,
+                r.iop_pc,
+                r.frames,
+                r.syscalls,
+                t.elapsed().as_secs_f64(),
+                r.stop
+            );
+        }
+        if r.stop != zeremu_core::StopReason::StepLimit {
+            let h = &m.cpu.history;
+            let at = (m.cpu.cycles & 63) as usize;
+            let seq: Vec<String> = (0..64).map(|i| format!("{:x}", h[(at + i) & 63])).collect();
+            println!("últimos PCs do EE: {}", seq.join(" "));
+            println!("EE regs: {:x?}", m.cpu.gpr.map(|r| r as u32));
+            if let Ok(n) = std::env::var("ZEREMU_TRACE") {
+                let n: usize = n.parse()?;
+                for _ in 0..n {
+                    let pc = m.cpu.pc;
+                    let op = m.bus.read32(pc);
+                    println!(
+                        "T {pc:08x} {op:08x} v0={:x} v1={:x} a0={:x} sp={:x} ra={:x} k0={:x} k1={:x}",
+                        m.cpu.r(2) as u32,
+                        m.cpu.r(3) as u32,
+                        m.cpu.r(4) as u32,
+                        m.cpu.r(29) as u32,
+                        m.cpu.r(31) as u32,
+                        m.cpu.r(26) as u32,
+                        m.cpu.r(27) as u32
+                    );
+                    match m.cpu.step(&mut m.bus) {
+                        Ok(()) => {}
+                        Err(zeremu_core::ee::Trap::Syscall { .. }) => m.cpu.exception(8),
+                        Err(e) => {
+                            println!("{e:?}");
+                            break;
+                        }
+                    }
+                    if m.cpu.pc == 0 {
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    println!("syscalls: {:x?}", m.syscall_hist);
+    println!("{}", m.debug_state());
+    if std::env::var_os("ZEREMU_EVENTS").is_some() {
+        for e in m.debug_events() {
+            println!("  {e}");
+        }
+    }
+    if std::env::var_os("ZEREMU_SAMPLE").is_some() {
+        let mut hist = std::collections::BTreeMap::<u32, u32>::new();
+        let mut ee = std::collections::BTreeMap::<u32, u32>::new();
+        for _ in 0..4000 {
+            m.run(997, &cancel);
+            *hist.entry(m.iop.pc).or_default() += 1;
+            *ee.entry(m.cpu.pc).or_default() += 1;
+        }
+        let mut v: Vec<_> = hist.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        println!("PCs do IOP: {:x?}", &v[..v.len().min(20)]);
+        let mut v: Vec<_> = ee.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        println!("PCs do EE: {:x?}", &v[..v.len().min(12)]);
+        println!("IOP regs: {:x?}", m.iop.gpr);
+        if let Ok(r) = std::env::var("ZEREMU_DUMP") {
+            for part in r.split(',') {
+                let (iop, a) = part.strip_prefix('i').map_or((false, part), |x| (true, x));
+                let a = u32::from_str_radix(a, 16)?;
+                for i in 0..24 {
+                    let addr = a + 4 * i;
+                    let w = if iop {
+                        m.bus.iop_read32(addr)
+                    } else {
+                        m.bus.read32(addr)
+                    };
+                    println!("{}{addr:08x}: {w:08x}", if iop { "i" } else { "" });
+                }
+            }
+        }
+    }
+    println!("E/S desconhecida ({} endereços):", m.bus.unknown_io.len());
+    for (a, n) in m
+        .bus
+        .unknown_io
+        .iter()
+        .filter(|(a, _)| (**a >> 24) != 0x1E)
+        .take(120)
+    {
+        print!("{a:08x}:{n} ");
+    }
+    println!();
+    Ok(())
+}

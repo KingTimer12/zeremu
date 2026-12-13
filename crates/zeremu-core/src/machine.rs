@@ -1,9 +1,19 @@
-//! A máquina: barramento + EE, com boot direto do ELF do jogo e HLE de algumas syscalls do kernel.
+//! A máquina: barramento, EE e IOP.
+//!
+//! Dois modos de boot: pela BIOS real ([`Machine::boot_bios`], EE e IOP executam o código do
+//! console) ou direto pelo ELF do jogo ([`Machine::boot_elf`], só o EE, com HLE de algumas
+//! syscalls do kernel).
 
 use crate::bus::{Bus, IoStats, RAM_SIZE};
 use crate::ee::{Cpu, Trap};
 use crate::elf::Elf;
+use crate::hw::IOP_DIVIDER;
+use crate::hw::cdvd::{DiscImage, NVM_SIZE};
+use crate::iop::{Iop, IopTrap};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A cada quantos ciclos do EE o hardware (temporizadores, vblank, DMA) avança.
+const TICK: u64 = 64;
 
 /// Por que a execução parou.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,8 +22,12 @@ pub enum StopReason {
     StepLimit,
     /// Cancelado de fora.
     Cancelled,
-    /// A CPU parou em algo que ainda não sabemos emular.
+    /// O EE parou em algo que ainda não sabemos emular.
     Trap(Trap),
+    /// O IOP parou num opcode desconhecido.
+    Iop(IopTrap),
+    /// O EE chegou ao PC de [`Machine::break_at_pc`].
+    Breakpoint,
 }
 
 /// Resumo de uma execução.
@@ -24,6 +38,20 @@ pub struct RunReport {
     pub stop: StopReason,
     pub syscalls: u64,
     pub io: IoStats,
+    /// PC do IOP (só no boot pela BIOS).
+    pub iop_pc: u32,
+    /// Quadros de vídeo completos desde o boot.
+    pub frames: u64,
+}
+
+/// Como a máquina foi iniciada.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum BootMode {
+    /// ELF do jogo direto na RAM, só o EE, syscalls em HLE.
+    #[default]
+    Elf,
+    /// BIOS real em EE e IOP.
+    Bios,
 }
 
 /// PS2 (por enquanto só o EE e a memória).
@@ -31,7 +59,15 @@ pub struct RunReport {
 pub struct Machine {
     pub bus: Bus,
     pub cpu: Cpu,
+    pub iop: Iop,
+    pub mode: BootMode,
     syscalls: u64,
+    /// Syscalls do EE por número (diagnóstico).
+    pub syscall_hist: std::collections::BTreeMap<u32, u64>,
+    /// Para a execução quando o EE chamar esta syscall (depuração).
+    pub break_on_syscall: Option<u32>,
+    /// Para a execução quando o EE chegar neste PC (depuração).
+    pub break_at_pc: Option<u32>,
     /// Próximo id devolvido por CreateSema/CreateThread/AddIntcHandler.
     next_id: u32,
 }
@@ -50,6 +86,83 @@ impl Machine {
         self.bus.load_bios(rom);
     }
 
+    /// Liga o console pela BIOS (já carregada com [`Machine::load_bios`]): EE e IOP partem do
+    /// vetor de reset. `pal` escolhe o ritmo de vídeo.
+    pub fn boot_bios(&mut self, pal: bool) {
+        self.cpu = Cpu::default();
+        self.iop = Iop::new();
+        self.mode = BootMode::Bios;
+        self.bus.hw.pal = pal;
+    }
+
+    /// Conteúdo da NVRAM (EEPROM do mecacon; configurações e região do console).
+    pub fn load_nvm(&mut self, data: &[u8]) {
+        let n = data.len().min(NVM_SIZE);
+        self.bus.hw.cdvd.nvm[..n].copy_from_slice(&data[..n]);
+    }
+
+    /// Põe um disco na bandeja.
+    pub fn insert_disc(&mut self, disc: Box<dyn DiscImage>) {
+        self.bus.hw.cdvd.disc = Some(disc);
+    }
+
+    /// Resumo do estado de SIF, DMA e interrupções (depuração).
+    #[must_use]
+    pub fn debug_state(&self) -> String {
+        let hw = &self.bus.hw;
+        let s = &hw.sif;
+        let d = &hw.dmac;
+        let i = &hw.iop_dma;
+        format!(
+            "SIF mscom={:x} smcom={:x} msflg={:x} smflg={:x} ctrl={:x} fifo0={} fifo1={}\n\
+             EE intc stat={:x} mask={:x} | dmac ctrl={:x} stat={:x} | ch5 chcr={:x} qwc={:x} madr={:x} | ch6 chcr={:x} tadr={:x}\n\
+             IOP i_stat={:x} i_mask={:x} i_ctrl={:x} | dicr={:x} dicr2={:x} | ch9 chcr={:x} tadr={:x} | ch10 chcr={:x} madr={:x}\n\
+             EE status={:x} cause={:x} epc={:x} | IOP status={:x} cause={:x} epc={:x}",
+            s.mscom,
+            s.smcom,
+            s.msflg,
+            s.smflg,
+            s.ctrl,
+            s.fifo0.len(),
+            s.fifo1.len(),
+            hw.intc_stat,
+            hw.intc_mask,
+            d.ctrl,
+            d.stat,
+            d.chans[5].chcr,
+            d.chans[5].qwc,
+            d.chans[5].madr,
+            d.chans[6].chcr,
+            d.chans[6].tadr,
+            hw.i_stat,
+            hw.i_mask,
+            hw.i_ctrl,
+            i.dicr,
+            i.dicr2,
+            i.chans[9].chcr,
+            i.chans[9].tadr,
+            i.chans[10].chcr,
+            i.chans[10].madr,
+            self.cpu.cop0[12],
+            self.cpu.cop0[13],
+            self.cpu.cop0[14],
+            self.iop.cop0[12],
+            self.iop.cop0[13],
+            self.iop.cop0[14],
+        )
+    }
+
+    /// Eventos recentes de DMA/SIF (depuração).
+    #[must_use]
+    pub fn debug_events(&self) -> Vec<String> {
+        self.bus.hw.events.iter().cloned().collect()
+    }
+
+    /// Texto que o EE (SIO) e o IOP escreveram no console desde a última chamada.
+    pub fn take_tty(&mut self) -> (String, String) {
+        (self.bus.hw.ee_tty.take(), self.bus.hw.iop_tty.take())
+    }
+
     /// Carrega o ELF e aponta o PC para o ponto de entrada (boot rápido, sem BIOS).
     pub fn boot_elf(&mut self, elf: &Elf) {
         for s in &elf.segments {
@@ -60,10 +173,14 @@ impl Machine {
         }
         self.cpu = Cpu::new(elf.entry);
         self.cpu.set(29, (RAM_SIZE as u64) - 0x10);
+        self.mode = BootMode::Elf;
     }
 
     /// Executa até `max_steps` instruções, ou até `cancel` virar `true`.
     pub fn run(&mut self, max_steps: u64, cancel: &AtomicBool) -> RunReport {
+        if self.mode == BootMode::Bios {
+            return self.run_bios(max_steps, cancel);
+        }
         let start = self.cpu.cycles;
         let stop = loop {
             if self.cpu.cycles - start >= max_steps {
@@ -88,6 +205,61 @@ impl Machine {
             stop,
             syscalls: self.syscalls,
             io: self.bus.io,
+            iop_pc: self.iop.pc,
+            frames: self.bus.hw.frames,
+        }
+    }
+
+    /// EE e IOP juntos: 8 instruções do EE para cada uma do IOP; o hardware anda em blocos.
+    fn run_bios(&mut self, max_steps: u64, cancel: &AtomicBool) -> RunReport {
+        let start = self.cpu.cycles;
+        let stop = 'run: loop {
+            let done = self.cpu.cycles - start;
+            if done >= max_steps {
+                break StopReason::StepLimit;
+            }
+            if done & 0xFFFF == 0 && cancel.load(Ordering::Relaxed) {
+                break StopReason::Cancelled;
+            }
+            for _ in 0..TICK / IOP_DIVIDER {
+                for _ in 0..IOP_DIVIDER {
+                    let hw = &self.bus.hw;
+                    self.cpu.poll_interrupts(hw.ee_int0(), hw.ee_int1());
+                    if self.break_at_pc == Some(self.cpu.pc) {
+                        break 'run StopReason::Breakpoint;
+                    }
+                    match self.cpu.step(&mut self.bus) {
+                        Ok(()) => {}
+                        Err(t @ Trap::Syscall { number, .. })
+                            if self.break_on_syscall == Some(number) =>
+                        {
+                            break 'run StopReason::Trap(t);
+                        }
+                        Err(Trap::Syscall { number, .. }) => {
+                            self.syscalls += 1;
+                            *self.syscall_hist.entry(number).or_default() += 1;
+                            self.cpu.exception(8);
+                        }
+                        Err(Trap::Break { .. }) => self.cpu.exception(9),
+                        Err(Trap::Overflow { .. }) => self.cpu.exception(12),
+                        Err(t @ Trap::Unimplemented { .. }) => break 'run StopReason::Trap(t),
+                    }
+                }
+                self.iop.poll_interrupts(self.bus.hw.iop_irq());
+                if let Err(t) = self.iop.step(&mut self.bus) {
+                    break 'run StopReason::Iop(t);
+                }
+            }
+            self.bus.tick(TICK);
+        };
+        RunReport {
+            executed: self.cpu.cycles - start,
+            pc: self.cpu.pc,
+            stop,
+            syscalls: self.syscalls,
+            io: self.bus.io,
+            iop_pc: self.iop.pc,
+            frames: self.bus.hw.frames,
         }
     }
 

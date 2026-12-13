@@ -5,10 +5,12 @@
 //! [`Trap::Unimplemented`].
 
 mod fpu;
+mod mmi;
 #[cfg(test)]
 mod tests;
 
 use crate::bus::Bus;
+use crate::tlb::TlbEntry;
 
 /// Motivo pelo qual um passo não terminou normalmente.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +50,28 @@ pub struct Cpu {
     pub next_pc: u32,
     pub hi: u64,
     pub lo: u64,
+    /// HI/LO do pipeline 1 (`mult1`, `div1`, `mfhi1`...).
+    pub hi1: u64,
+    pub lo1: u64,
+    /// Registrador SA (deslocamento de `qfsrv`).
+    pub sa: u32,
+    /// Registradores do VU0 acessados por `qmfc2`/`qmtc2`/`cfc2`/`ctc2`.
+    pub vf: [u128; 32],
+    pub vi: [u32; 32],
+    /// A próxima instrução está no slot de atraso de um desvio.
+    pub in_slot: bool,
+    cur_pc: u32,
+    cur_slot: bool,
     pub cop0: [u32; 32],
     pub fpr: [u32; 32],
     pub fcr31: u32,
     pub acc: u32,
     /// Instruções executadas.
     pub cycles: u64,
+    /// Instruções macro do VU0 ignoradas (o VU0 ainda não é emulado).
+    pub vu0_macro_skipped: u64,
+    /// Últimos PCs executados (para depuração).
+    pub history: [u32; 64],
 }
 
 impl Default for Cpu {
@@ -103,8 +121,15 @@ impl Op {
     }
 }
 
+const COP0_INDEX: usize = 0;
+const COP0_ENTRYLO0: usize = 2;
+const COP0_ENTRYLO1: usize = 3;
+const COP0_PAGEMASK: usize = 5;
 const COP0_COUNT: usize = 9;
+const COP0_ENTRYHI: usize = 10;
+const COP0_COMPARE: usize = 11;
 const COP0_STATUS: usize = 12;
+const COP0_CAUSE: usize = 13;
 const COP0_EPC: usize = 14;
 const COP0_PRID: usize = 15;
 const COP0_ERROREPC: usize = 30;
@@ -122,11 +147,25 @@ impl Cpu {
             next_pc: entry.wrapping_add(4),
             hi: 0,
             lo: 0,
+            hi1: 0,
+            lo1: 0,
+            sa: 0,
+            vf: {
+                let mut vf = [0u128; 32];
+                vf[0] = u128::from(1.0f32.to_bits()) << 96;
+                vf
+            },
+            vi: [0; 32],
+            in_slot: false,
+            cur_pc: entry,
+            cur_slot: false,
             cop0,
             fpr: [0; 32],
             fcr31: 0,
             acc: 0,
             cycles: 0,
+            vu0_macro_skipped: 0,
+            history: [0; 64],
         }
     }
 
@@ -134,6 +173,49 @@ impl Cpu {
     pub fn jump_to(&mut self, addr: u32) {
         self.pc = addr;
         self.next_pc = addr.wrapping_add(4);
+    }
+
+    /// Entra no tratador de exceção do kernel pela instrução que acabou de falhar em [`Cpu::step`].
+    /// `code` é o ExcCode do registrador Cause (8 = syscall, 9 = break, 12 = overflow).
+    pub fn exception(&mut self, code: u32) {
+        self.enter_exception(code, self.cur_pc, self.cur_slot);
+    }
+
+    /// Atualiza as linhas de interrupção (INT0 = INTC, INT1 = DMAC) e entra no tratador se
+    /// a interrupção estiver habilitada. Devolve `true` se entrou.
+    pub fn poll_interrupts(&mut self, int0: bool, int1: bool) -> bool {
+        let cause =
+            (self.cop0[COP0_CAUSE] & !0xC00) | (u32::from(int0) << 10) | (u32::from(int1) << 11);
+        self.cop0[COP0_CAUSE] = cause;
+        let status = self.cop0[COP0_STATUS];
+        let enabled = status & 1 != 0 && status & (1 << 16) != 0 && status & 6 == 0;
+        if enabled && cause & status & 0xFC00 != 0 {
+            self.enter_exception(0, self.pc, self.in_slot);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn enter_exception(&mut self, code: u32, pc: u32, slot: bool) {
+        let status = self.cop0[COP0_STATUS];
+        let mut cause = self.cop0[COP0_CAUSE] & !(0x7C | (1 << 31));
+        cause |= code << 2;
+        if status & 2 == 0 {
+            self.cop0[COP0_EPC] = if slot { pc.wrapping_sub(4) } else { pc };
+            if slot {
+                cause |= 1 << 31;
+            }
+        }
+        self.cop0[COP0_CAUSE] = cause;
+        self.cop0[COP0_STATUS] = status | 2;
+        let base = if status & (1 << 22) != 0 {
+            0xBFC0_0200
+        } else {
+            0x8000_0000
+        };
+        self.in_slot = false;
+        self.jump_to(base + if code == 0 { 0x200 } else { 0x180 });
     }
 
     /// Valor de 64 bits de um registrador.
@@ -157,6 +239,7 @@ impl Cpu {
     }
 
     fn branch(&mut self, cond: bool, op: Op) {
+        self.in_slot = true;
         if cond {
             self.next_pc = self.pc.wrapping_add((op.simm() as u32) << 2);
         }
@@ -178,16 +261,24 @@ impl Cpu {
     /// [`Trap`] quando a instrução gera exceção ou ainda não é emulada; o PC fica na instrução.
     pub fn step(&mut self, bus: &mut Bus) -> Result<(), Trap> {
         let pc = self.pc;
+        self.cur_pc = pc;
+        self.cur_slot = std::mem::take(&mut self.in_slot);
+        self.history[(self.cycles & 63) as usize] = pc;
         let op = Op(bus.read32(pc));
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         self.cycles += 1;
-        self.cop0[COP0_COUNT] = self.cop0[COP0_COUNT].wrapping_add(1);
+        let count = self.cop0[COP0_COUNT].wrapping_add(1);
+        self.cop0[COP0_COUNT] = count;
+        if count == self.cop0[COP0_COMPARE] {
+            self.cop0[COP0_CAUSE] |= 1 << 15;
+        }
         let res = self.exec(op, pc, bus);
         if res.is_err() {
             // Volta para a instrução que falhou.
             self.pc = pc;
             self.next_pc = pc.wrapping_add(4);
+            self.in_slot = self.cur_slot;
         }
         res
     }
@@ -206,8 +297,12 @@ impl Cpu {
         match op.op() {
             0x00 => return self.special(op, pc),
             0x01 => return self.regimm(op, pc),
-            0x02 => self.next_pc = (self.pc & 0xF000_0000) | ((op.0 & 0x03FF_FFFF) << 2),
+            0x02 => {
+                self.in_slot = true;
+                self.next_pc = (self.pc & 0xF000_0000) | ((op.0 & 0x03FF_FFFF) << 2);
+            }
             0x03 => {
+                self.in_slot = true;
                 self.set(31, u64::from(pc.wrapping_add(8)));
                 self.next_pc = (self.pc & 0xF000_0000) | ((op.0 & 0x03FF_FFFF) << 2);
             }
@@ -229,7 +324,15 @@ impl Cpu {
             0x0D => self.set(rt, self.r(rs) | u64::from(op.imm())),
             0x0E => self.set(rt, self.r(rs) ^ u64::from(op.imm())),
             0x0F => self.set(rt, sext32(op.imm() << 16)),
-            0x10 => return self.cop0_op(op, pc),
+            0x10 => return self.cop0_op(op, pc, bus),
+            0x12 => return self.cop2_op(op, pc),
+            0x36 => {
+                let v = bus.read128(ea & !15);
+                if rt != 0 {
+                    self.vf[rt] = v;
+                }
+            }
+            0x3E => bus.write128(ea & !15, self.vf[rt]),
             0x11 => return self.cop1_op(op, pc),
             0x14 => self.branch_likely(self.r(rs) == self.r(rt), op),
             0x15 => self.branch_likely(self.r(rs) != self.r(rt), op),
@@ -290,8 +393,12 @@ impl Cpu {
                 rd,
                 sext32(((self.r32(rt) as i32) >> (self.r32(rs) & 31)) as u32),
             ),
-            0x08 => self.next_pc = self.r32(rs),
+            0x08 => {
+                self.in_slot = true;
+                self.next_pc = self.r32(rs);
+            }
             0x09 => {
+                self.in_slot = true;
                 let target = self.r32(rs);
                 self.set(rd, u64::from(pc.wrapping_add(8)));
                 self.next_pc = target;
@@ -356,8 +463,8 @@ impl Cpu {
             0x25 => self.set(rd, self.r(rs) | self.r(rt)),
             0x26 => self.set(rd, self.r(rs) ^ self.r(rt)),
             0x27 => self.set(rd, !(self.r(rs) | self.r(rt))),
-            0x28 => self.set(rd, 0), // mfsa: registrador SA ainda não modelado
-            0x29 => {}               // mtsa: registrador SA ainda não modelado
+            0x28 => self.set(rd, u64::from(self.sa)),
+            0x29 => self.sa = self.r32(rs) & 0xF,
             0x2A => self.set(rd, u64::from((self.r(rs) as i64) < (self.r(rt) as i64))),
             0x2B => self.set(rd, u64::from(self.r(rs) < self.r(rt))),
             0x2C | 0x2D => self.set(rd, self.r(rs).wrapping_add(self.r(rt))),
@@ -411,18 +518,61 @@ impl Cpu {
                 self.set(31, link());
                 self.branch(v >= 0, op);
             }
-            0x18 | 0x19 => {} // mtsab, mtsah: registrador SA ainda não modelado
+            0x18 => self.sa = (self.r32(op.rs()) ^ op.imm()) & 0xF, // mtsab
+            0x19 => self.sa = ((self.r32(op.rs()) ^ op.imm()) & 0x7) << 1, // mtsah
             _ => return Self::unimpl(pc, op),
         }
         Ok(())
     }
 
-    fn cop0_op(&mut self, op: Op, pc: u32) -> Result<(), Trap> {
+    fn cop0_op(&mut self, op: Op, pc: u32, bus: &mut Bus) -> Result<(), Trap> {
         match op.rs() {
             0x00 => self.set(op.rt(), sext32(self.cop0[op.rd()])),
-            0x04 => self.cop0[op.rd()] = self.r32(op.rt()),
+            0x04 => {
+                if op.rd() == COP0_COMPARE {
+                    self.cop0[COP0_CAUSE] &= !(1 << 15);
+                }
+                self.cop0[op.rd()] = self.r32(op.rt());
+            }
+            0x08 => {
+                // bc0f/bc0t: CPCOND0 fica em 1 (DMA ociosa)
+                match op.rt() {
+                    0 => self.branch(false, op),
+                    1 => self.branch(true, op),
+                    2 => self.branch_likely(false, op),
+                    3 => self.branch_likely(true, op),
+                    _ => return Self::unimpl(pc, op),
+                }
+            }
             0x10 => match op.funct() {
-                0x02 | 0x06 | 0x08 => {} // tlbwi, tlbwr, tlbp: TLB ainda não modelada
+                0x01 => {
+                    // tlbr
+                    let e = bus.tlb.entries[(self.cop0[COP0_INDEX] & 0x3F) as usize % 48];
+                    self.cop0[COP0_PAGEMASK] = e.page_mask;
+                    self.cop0[COP0_ENTRYHI] = e.entry_hi;
+                    self.cop0[COP0_ENTRYLO0] = e.entry_lo0;
+                    self.cop0[COP0_ENTRYLO1] = e.entry_lo1;
+                }
+                0x02 | 0x06 => {
+                    // tlbwi, tlbwr (tlbwr usa Random; aqui o mesmo índice)
+                    let i = (self.cop0[COP0_INDEX] & 0x3F) as usize;
+                    bus.tlb.write(
+                        i,
+                        TlbEntry {
+                            page_mask: self.cop0[COP0_PAGEMASK],
+                            entry_hi: self.cop0[COP0_ENTRYHI],
+                            entry_lo0: self.cop0[COP0_ENTRYLO0],
+                            entry_lo1: self.cop0[COP0_ENTRYLO1],
+                        },
+                    );
+                }
+                0x08 => {
+                    // tlbp
+                    self.cop0[COP0_INDEX] = match bus.tlb.probe(self.cop0[COP0_ENTRYHI]) {
+                        Some(i) => i as u32,
+                        None => 0x8000_0000,
+                    };
+                }
                 0x18 => {
                     // eret
                     let status = self.cop0[COP0_STATUS];
@@ -444,55 +594,113 @@ impl Cpu {
         Ok(())
     }
 
-    fn mmi(&mut self, op: Op, pc: u32) -> Result<(), Trap> {
-        let (rs, rt, rd) = (op.rs(), op.rt(), op.rd());
-        match op.funct() {
-            // mflo1/mfhi1/mtlo1/mthi1 e mult1/div1 usam o pipeline 1; aqui compartilham hi/lo.
-            0x10 => self.set(rd, self.hi),
-            0x12 => self.set(rd, self.lo),
-            0x11 => self.hi = self.r(rs),
-            0x13 => self.lo = self.r(rs),
-            0x18 => {
-                let p = i64::from(self.r32(rs) as i32) * i64::from(self.r32(rt) as i32);
-                self.lo = sext32(p as u32);
-                self.hi = sext32((p >> 32) as u32);
-                self.set(rd, self.lo);
+    /// Movimentos entre o EE e o VU0 (modo macro do VU0 ainda não existe).
+    fn cop2_op(&mut self, op: Op, pc: u32) -> Result<(), Trap> {
+        let (rt, rd) = (op.rt(), op.rd());
+        match op.rs() {
+            0x01 => {
+                if rt != 0 {
+                    self.gpr[rt] = self.vf[rd];
+                }
             }
-            0x1A => self.div_signed(rs, rt),
-            0x1B => self.div_unsigned(rs, rt),
-            0x08 if op.sa() == 0x00 => self.lanes32(rd, rs, rt, u32::wrapping_add), // paddw
-            0x08 if op.sa() == 0x01 => self.lanes32(rd, rs, rt, u32::wrapping_sub), // psubw
-            0x28 if op.sa() == 0x10 => self.lanes32(rd, rs, rt, u32::saturating_add), // padduw
-            0x09 if op.sa() == 0x12 => self.set128(rd, self.gpr[rs] & self.gpr[rt]), // pand
-            0x09 if op.sa() == 0x13 => self.set128(rd, self.gpr[rs] ^ self.gpr[rt]), // pxor
-            0x29 if op.sa() == 0x12 => self.set128(rd, self.gpr[rs] | self.gpr[rt]), // por
-            0x29 if op.sa() == 0x13 => self.set128(rd, !(self.gpr[rs] | self.gpr[rt])), // pnor
-            // pcpyld: hi64 = rs.lo64, lo64 = rt.lo64
-            0x09 if op.sa() == 0x0E => {
-                self.set128(rd, (u128::from(self.r(rs)) << 64) | u128::from(self.r(rt)))
+            0x02 => self.set(rt, sext32(self.vi[rd])),
+            0x05 => {
+                if rd != 0 {
+                    self.vf[rd] = self.gpr[rt];
+                }
             }
-            // pcpyud: lo64 = rs.hi64, hi64 = rt.hi64
-            0x29 if op.sa() == 0x0E => {
-                self.set128(rd, (self.gpr[rs] >> 64) | ((self.gpr[rt] >> 64) << 64))
+            0x06 => {
+                if rd != 0 {
+                    self.vi[rd] = if rd < 16 {
+                        self.r32(rt) & 0xFFFF
+                    } else {
+                        self.r32(rt)
+                    };
+                }
             }
+            // bc2f/bc2t: o VU0 nunca está rodando um micro programa
+            0x08 => match op.rt() {
+                0 => self.branch(true, op),
+                1 => self.branch(false, op),
+                2 => self.branch_likely(true, op),
+                3 => self.branch_likely(false, op),
+                _ => return Self::unimpl(pc, op),
+            },
+            // Instruções macro do VU0: ainda sem VU, viram no-op contado.
+            0x10..=0x1F => self.vu0_macro_skipped += 1,
             _ => return Self::unimpl(pc, op),
         }
         Ok(())
     }
 
-    fn set128(&mut self, rd: usize, v: u128) {
-        if rd != 0 {
-            self.gpr[rd] = v;
+    fn mmi(&mut self, op: Op, pc: u32) -> Result<(), Trap> {
+        let (rs, rt, rd) = (op.rs(), op.rt(), op.rd());
+        match op.funct() {
+            0x00 | 0x01 | 0x20 | 0x21 => {
+                // madd, maddu, madd1, maddu1
+                let signed = op.funct() & 1 == 0;
+                let p1 = op.funct() >= 0x20;
+                let (hi, lo) = if p1 {
+                    (self.hi1, self.lo1)
+                } else {
+                    (self.hi, self.lo)
+                };
+                let acc = (u64::from(hi as u32) << 32) | u64::from(lo as u32);
+                let prod = if signed {
+                    (i64::from(self.r32(rs) as i32) * i64::from(self.r32(rt) as i32)) as u64
+                } else {
+                    u64::from(self.r32(rs)) * u64::from(self.r32(rt))
+                };
+                let v = acc.wrapping_add(prod);
+                let (nlo, nhi) = (sext32(v as u32), sext32((v >> 32) as u32));
+                if p1 {
+                    (self.lo1, self.hi1) = (nlo, nhi);
+                } else {
+                    (self.lo, self.hi) = (nlo, nhi);
+                }
+                self.set(rd, nlo);
+            }
+            0x04 => {
+                // plzcw: zeros/uns à esquerda menos um, por palavra
+                let f = |w: u32| {
+                    let w = if w & 0x8000_0000 != 0 { !w } else { w };
+                    w.leading_zeros().saturating_sub(1)
+                };
+                let v = self.r(rs);
+                self.set(
+                    rd,
+                    u64::from(f(v as u32)) | (u64::from(f((v >> 32) as u32)) << 32),
+                );
+            }
+            0x10 => self.set(rd, self.hi1),
+            0x12 => self.set(rd, self.lo1),
+            0x11 => self.hi1 = self.r(rs),
+            0x13 => self.lo1 = self.r(rs),
+            0x18 | 0x19 => {
+                let p = if op.funct() == 0x18 {
+                    (i64::from(self.r32(rs) as i32) * i64::from(self.r32(rt) as i32)) as u64
+                } else {
+                    u64::from(self.r32(rs)) * u64::from(self.r32(rt))
+                };
+                self.lo1 = sext32(p as u32);
+                self.hi1 = sext32((p >> 32) as u32);
+                self.set(rd, self.lo1);
+            }
+            0x1A | 0x1B => {
+                let (hi, lo) = (self.hi, self.lo);
+                if op.funct() == 0x1A {
+                    self.div_signed(rs, rt);
+                } else {
+                    self.div_unsigned(rs, rt);
+                }
+                (self.hi1, self.lo1) = (self.hi, self.lo);
+                (self.hi, self.lo) = (hi, lo);
+            }
+            0x08 | 0x09 | 0x28 | 0x29 => return self.mmi_lanes(op, pc),
+            0x30..=0x3F => return self.mmi_shift(op, pc),
+            _ => return Self::unimpl(pc, op),
         }
-    }
-
-    /// Aplica `f` em cada uma das 4 palavras de 32 bits.
-    fn lanes32(&mut self, rd: usize, rs: usize, rt: usize, f: impl Fn(u32, u32) -> u32) {
-        let (a, b) = (self.gpr[rs], self.gpr[rt]);
-        let v = (0..4).fold(0u128, |acc, i| {
-            acc | (u128::from(f((a >> (32 * i)) as u32, (b >> (32 * i)) as u32)) << (32 * i))
-        });
-        self.set128(rd, v);
+        Ok(())
     }
 
     fn lwl(&mut self, rt: usize, ea: u32, bus: &mut Bus) {
