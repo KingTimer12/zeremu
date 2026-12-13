@@ -1,6 +1,7 @@
 //! zeremu: emulador de PlayStation 2 (experimental) com suporte a controle.
 #![windows_subsystem = "windows"]
 
+mod audio;
 mod app;
 mod config;
 mod controls;

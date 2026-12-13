@@ -156,6 +156,14 @@ fn run_bios(
     }
     m.boot_bios(info.region == "Europa");
     m.enable_video();
+    let audio = match crate::audio::AudioOut::open() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            detail.push(format!("sem som: {e}"));
+            None
+        }
+    };
+    let mut samples = Vec::new();
     let (mut ee, mut iop) = (LineSplitter::default(), LineSplitter::default());
     let mut executed = 0;
     let mut flushed = Instant::now();
@@ -165,6 +173,11 @@ fn run_bios(
         }
         let r = m.run(BIOS_SLICE, cancel);
         executed += r.executed;
+        m.take_audio(&mut samples);
+        if let Some(a) = &audio {
+            a.push(&samples);
+        }
+        samples.clear();
         let (e, i) = m.take_tty();
         let mut lines = Vec::new();
         ee.feed("EE", &e, &mut lines);
