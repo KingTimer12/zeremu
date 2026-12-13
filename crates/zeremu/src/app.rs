@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::controls::{self, PadEdges};
 use crate::emu::{self, Session};
-use crate::{library, settings};
+use crate::{library, screen, settings};
 use higanbana_gpui::components::*;
 use higanbana_gpui::cx::Mailbox;
 use higanbana_gpui::prelude::*;
@@ -19,14 +19,16 @@ const POLL: Duration = Duration::from_millis(8);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Library,
+    Screen,
     Controls,
     Settings,
     Log,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 4] = [
+    const ALL: [(Self, &'static str, &'static str); 5] = [
         (Self::Library, "Biblioteca", "disc-3"),
+        (Self::Screen, "Tela", "tv"),
         (Self::Controls, "Controles", "gamepad"),
         (Self::Settings, "Configurações", "settings-2"),
         (Self::Log, "Registro", "scroll-text"),
@@ -65,6 +67,8 @@ pub struct Zeremu {
 
     pub session: Option<Session>,
     pub last_run: Option<emu::Outcome>,
+    /// Imagem da tela emulada (atualizada a cada quadro novo).
+    pub screen: Option<ImageSource>,
 }
 
 impl Zeremu {
@@ -102,6 +106,7 @@ impl Zeremu {
             bios: None,
             session: None,
             last_run: None,
+            screen: None,
             cfg,
         };
         v.check_bios();
@@ -188,11 +193,18 @@ impl Zeremu {
             &format!("iniciando {} ({})", game.title, game.serial),
         );
         let console = emu::Console::default();
-        let (g, c, con) = (game.clone(), cancel.clone(), console.clone());
+        let screen = emu::Screen::default();
+        let (g, c, con, scr) = (
+            game.clone(),
+            cancel.clone(),
+            console.clone(),
+            screen.clone(),
+        );
         cx.spawn(
-            move || emu::run(&g, bios, &c, &con),
+            move || emu::run(&g, bios, &c, &con, &scr),
             |v: &mut Zeremu, out: emu::Outcome, cx| {
                 v.drain_console();
+                v.drain_screen();
                 v.session = None;
                 for d in &out.detail {
                     v.log.push(LogLevel::Info, d);
@@ -220,7 +232,10 @@ impl Zeremu {
             game,
             cancel,
             console,
+            screen,
         });
+        self.screen = None;
+        self.page = Page::Screen;
         cx.notify();
     }
 
@@ -255,7 +270,25 @@ impl Zeremu {
         !lines.is_empty()
     }
 
+    /// Copia para a imagem da UI o último quadro do GS, se houver um novo.
+    fn drain_screen(&mut self) -> bool {
+        let Some(s) = &self.session else {
+            return false;
+        };
+        let Some(f) = s.screen.lock().ok().and_then(|mut f| f.take()) else {
+            return false;
+        };
+        let (w, h, px) = screen::to_display(f);
+        self.screen
+            .get_or_insert_with(|| ImageData::dynamic(w, h))
+            .set_frame(w, h, px);
+        true
+    }
+
     pub fn tick(&mut self, cx: &mut EventCx) {
+        if self.drain_screen() && self.page == Page::Screen {
+            cx.notify();
+        }
         if self.drain_console() {
             cx.notify();
         }
@@ -346,6 +379,7 @@ impl View for Zeremu {
         let side = sidebar(self, cx);
         let page = match self.page {
             Page::Library => library::render(self, cx),
+            Page::Screen => screen::render(self, cx),
             Page::Controls => controls::render(self, cx),
             Page::Settings => settings::render(self, cx),
             Page::Log => log_page(self, cx),

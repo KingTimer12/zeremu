@@ -6,6 +6,7 @@ mod config;
 mod controls;
 mod emu;
 mod library;
+mod screen;
 mod settings;
 
 use higanbana_gpui::prelude::*;

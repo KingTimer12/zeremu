@@ -10,13 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeremu_core::ee::{GPR_NAMES, Trap};
 use zeremu_core::elf::Elf;
-use zeremu_core::{BiosInfo, GameInfo, IsoFile, Machine, StopReason};
+use zeremu_core::{BiosInfo, Frame, GameInfo, IsoFile, Machine, StopReason};
 
-/// Instruções do EE por fatia no modo BIOS (entre leituras do console e do cancelamento).
-const BIOS_SLICE: u64 = 5_000_000;
+/// Instruções do EE por fatia no modo BIOS (entre leituras do console, da tela e do
+/// cancelamento); ~1/5 de quadro.
+const BIOS_SLICE: u64 = 1_000_000;
 
 /// Linhas de texto do console emulado esperando a UI.
 pub type Console = Arc<Mutex<Vec<String>>>;
+
+/// Último quadro do GS esperando a UI.
+pub type Screen = Arc<Mutex<Option<Frame>>>;
 
 /// Limite de instruções por sessão enquanto não há vídeo nem temporização real.
 pub const MAX_STEPS: u64 = 200_000_000;
@@ -27,6 +31,7 @@ pub struct Session {
     pub game: GameInfo,
     pub cancel: Arc<AtomicBool>,
     pub console: Console,
+    pub screen: Screen,
 }
 
 /// Resultado entregue à UI.
@@ -70,11 +75,10 @@ fn find_nvm(bios: &Path) -> Option<(PathBuf, Vec<u8>)> {
 /// Liga o console pela BIOS com o disco na bandeja e roda até o usuário parar.
 fn run_bios(
     game: &GameInfo,
-    info: &BiosInfo,
-    rom: &[u8],
-    bios_path: &Path,
+    (info, rom, bios_path): (&BiosInfo, &[u8], &Path),
     cancel: &AtomicBool,
     console: &Mutex<Vec<String>>,
+    screen: &Mutex<Option<Frame>>,
     mut detail: Vec<String>,
 ) -> Outcome {
     let started = Instant::now();
@@ -92,6 +96,7 @@ fn run_bios(
         Err(e) => detail.push(format!("disco não inserido: {e}")),
     }
     m.boot_bios(info.region == "Europa");
+    m.enable_video();
     let (mut ee, mut iop) = (LineSplitter::default(), LineSplitter::default());
     let mut executed = 0;
     let r = loop {
@@ -105,6 +110,11 @@ fn run_bios(
             && let Ok(mut c) = console.lock()
         {
             c.extend(lines);
+        }
+        if let Some(f) = m.take_frame()
+            && let Ok(mut s) = screen.lock()
+        {
+            *s = Some(f);
         }
         if r.stop != StopReason::StepLimit {
             break r;
@@ -124,6 +134,11 @@ fn run_bios(
         r.iop_pc,
         m.bus.unknown_io.len(),
         if m.bus.unknown_io.len() >= 512 { "+" } else { "" }
+    ));
+    let (prims, pixels) = m.gs_stats();
+    detail.push(format!(
+        "GS: {prims} primitivas, {pixels} pixels; {}",
+        m.vif_stats()
     ));
     let (summary, ok) = describe(r.stop);
     Outcome {
@@ -168,6 +183,7 @@ pub fn run(
     bios: Option<PathBuf>,
     cancel: &AtomicBool,
     console: &Mutex<Vec<String>>,
+    screen: &Mutex<Option<Frame>>,
 ) -> Outcome {
     let started = Instant::now();
     let mut detail = Vec::new();
@@ -178,7 +194,7 @@ pub fn run(
                     "BIOS {} ({}) carregada; ligando o console com o disco na bandeja",
                     info.version, info.region
                 ));
-                return run_bios(game, &info, &rom, p, cancel, console, detail);
+                return run_bios(game, (&info, &rom, p), cancel, console, screen, detail);
             }
             Err(e) => detail.push(format!("BIOS ignorada: {e}")),
         }
@@ -261,7 +277,8 @@ mod tests {
             })
         };
         let console = Mutex::new(Vec::new());
-        let out = run(game, Some(bios), &cancel, &console);
+        let screen = Mutex::new(None);
+        let out = run(game, Some(bios), &cancel, &console, &screen);
         stopper.join().expect("thread");
         let lines = console.into_inner().expect("lock");
         for l in out.detail.iter().chain(&lines) {
@@ -269,5 +286,12 @@ mod tests {
         }
         assert!(out.ok, "{}", out.summary);
         assert!(lines.iter().any(|l| l.contains("Initialize Done")));
+        let f = screen.into_inner().expect("lock").expect("algum quadro");
+        assert!(
+            f.width >= 256 && f.height >= 192,
+            "{}x{}",
+            f.width,
+            f.height
+        );
     }
 }
