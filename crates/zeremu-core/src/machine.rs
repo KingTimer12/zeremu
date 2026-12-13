@@ -134,6 +134,18 @@ impl Machine {
         }
     }
 
+    /// Insere (`Some`) ou tira (`None`) o memory card da entrada `slot` (0 ou 1).
+    pub fn set_memcard(&mut self, slot: usize, card: Option<crate::Memcard>) {
+        if let Some(s) = self.bus.hw.sio2.cards.get_mut(slot) {
+            *s = card;
+        }
+    }
+
+    /// Memory card da entrada `slot`, para salvar a imagem.
+    pub fn memcard_mut(&mut self, slot: usize) -> Option<&mut crate::Memcard> {
+        self.bus.hw.sio2.cards.get_mut(slot)?.as_mut()
+    }
+
     /// Conteúdo da NVRAM (EEPROM do mecacon; configurações e região do console).
     pub fn load_nvm(&mut self, data: &[u8]) {
         let n = data.len().min(NVM_SIZE);

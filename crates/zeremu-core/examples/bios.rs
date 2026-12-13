@@ -50,6 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = zeremu_core::BiosInfo::identify(&rom)?;
     println!("BIOS {} ({}) {}", info.version, info.region, info.date);
     m.boot_bios(false);
+    // `ZEREMU_MC=arquivo.ps2`: memory card na entrada 1 (criado vazio se não existe; salvo no fim).
+    let mc_path = std::env::var("ZEREMU_MC").ok();
+    if let Some(p) = &mc_path {
+        let card = std::fs::read(p)
+            .ok()
+            .and_then(zeremu_core::Memcard::from_image)
+            .unwrap_or_default();
+        m.set_memcard(0, Some(card));
+    }
     m.break_on_syscall = std::env::var("ZEREMU_BREAK_SYSCALL")
         .ok()
         .and_then(|v| u32::from_str_radix(&v, 16).ok());
@@ -267,5 +276,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{a:08x}:{n} ");
     }
     println!();
+    if let Some(p) = &mc_path
+        && let Some(c) = m.memcard_mut(0)
+        && c.take_dirty()
+    {
+        std::fs::write(p, c.image())?;
+        println!("memory card salvo em {p}");
+    }
     Ok(())
 }

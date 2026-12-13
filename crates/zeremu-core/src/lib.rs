@@ -24,5 +24,6 @@ pub use disc::{GameInfo, Region};
 pub use error::{Error, Result};
 pub use gs::Frame;
 pub use hw::cdvd::{DiscImage, IsoFile};
+pub use hw::memcard::{MEMCARD_SIZE, Memcard};
 pub use hw::pad::PadInput;
 pub use machine::{BootMode, Machine, RunReport, StopReason};

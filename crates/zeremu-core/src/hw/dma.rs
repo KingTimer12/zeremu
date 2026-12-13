@@ -677,22 +677,28 @@ impl Bus {
             IOP_CDVD => self.cdvd_dma(),
             IOP_SIO2_IN | IOP_SIO2_OUT => {
                 let c = self.hw.iop_dma.chans[ch];
-                let words = (c.bcr & 0xFFFF) * (c.bcr >> 16).max(1);
+                // Um bloco por comando de `SEND3`: o `sio2man` põe cada pacote no começo de um
+                // bloco de `bcr & 0xFFFF` palavras e lê cada resposta do mesmo jeito.
+                let (size, blocks) = (c.bcr & 0xFFFF, (c.bcr >> 16).max(1));
                 if ch == IOP_SIO2_OUT && !self.hw.sio2.has_output() {
                     // O `sio2man` liga o DMA 12 antes de disparar a transferência: fica
                     // esperando as respostas.
                     self.hw.sio2.out_dma_waiting = true;
                     return;
                 }
-                for i in 0..words {
-                    let a = c.madr + 4 * i;
+                for b in 0..blocks {
+                    let base = c.madr + 4 * size * b;
                     if ch == IOP_SIO2_IN {
-                        for b in self.iop_ram32(a).to_le_bytes() {
-                            self.hw.sio2.push_in(b);
-                        }
+                        let block = (0..size)
+                            .flat_map(|i| self.iop_ram32(base + 4 * i).to_le_bytes())
+                            .collect();
+                        self.hw.sio2.push_block(block);
                     } else {
-                        let w: [u8; 4] = std::array::from_fn(|_| self.hw.sio2.pop_out());
-                        self.set_iop_ram32(a, u32::from_le_bytes(w));
+                        let mut reply = self.hw.sio2.pop_reply();
+                        reply.resize(4 * size as usize, 0xFF);
+                        for (i, w) in reply.as_chunks::<4>().0.iter().enumerate() {
+                            self.set_iop_ram32(base + 4 * i as u32, u32::from_le_bytes(*w));
+                        }
                     }
                 }
                 self.iop_dma_finish(ch);

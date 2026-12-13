@@ -2,6 +2,7 @@
 
 pub mod cdvd;
 mod dma;
+pub mod memcard;
 pub mod pad;
 mod sio2;
 mod timers;
