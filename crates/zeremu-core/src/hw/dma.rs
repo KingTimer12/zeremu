@@ -30,6 +30,8 @@ pub(crate) const EE_SIF1: usize = 6;
 const EE_SPR_FROM: usize = 8;
 const EE_SPR_TO: usize = 9;
 pub(crate) const IOP_CDVD: usize = 3;
+const IOP_SPU2_CORE0: usize = 4;
+const IOP_SPU2_CORE1: usize = 7;
 const IOP_SIF0: usize = 9;
 const IOP_SIF1: usize = 10;
 const IOP_SIO2_IN: usize = 11;
@@ -459,6 +461,8 @@ impl Bus {
             c.qwc -= n;
             if c.qwc == 0 {
                 self.ee_dma_finish(EE_IPU_TO);
+                // O último qword entregue ainda tem de ser consumido.
+                self.hw.ipu.run();
                 break;
             }
         }
@@ -734,6 +738,7 @@ impl Bus {
                 self.sif1_iop_pump();
             }
             IOP_CDVD => self.cdvd_dma(),
+            IOP_SPU2_CORE0 | IOP_SPU2_CORE1 => self.spu2_dma_start(ch),
             IOP_SIO2_IN | IOP_SIO2_OUT => {
                 let c = self.hw.iop_dma.chans[ch];
                 // Um bloco por comando de `SEND3`: o `sio2man` põe cada pacote no começo de um

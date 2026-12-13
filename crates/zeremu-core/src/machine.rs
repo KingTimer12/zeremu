@@ -206,6 +206,16 @@ impl Machine {
             .enumerate()
             .map(|(n, t)| format!(" T{n} {:x}/{:x} m{:x}", t.count, t.target, t.mode))
             .collect::<String>()
+            + &format!(
+                "\n{} | DMA3 chcr={:x} qwc={:x} madr={:x} | DMA4 chcr={:x} qwc={:x} madr={:x}",
+                hw.ipu.debug(),
+                d.chans[3].chcr,
+                d.chans[3].qwc,
+                d.chans[3].madr,
+                d.chans[4].chcr,
+                d.chans[4].qwc,
+                d.chans[4].madr
+            )
     }
 
     /// Eventos recentes de DMA/SIF (depuração).
@@ -227,6 +237,16 @@ impl Machine {
     /// Último quadro exibido pelo GS, se houver um novo desde a última chamada.
     pub fn take_frame(&mut self) -> Option<crate::gs::Frame> {
         self.bus.hw.frame.take()
+    }
+
+    /// Tira as amostras de áudio estéreo (48 kHz) geradas desde a última chamada.
+    pub fn take_audio(&mut self, out: &mut Vec<[i16; 2]>) {
+        out.extend(self.bus.hw.spu2.out.drain(..));
+    }
+
+    /// Blocos de PCM recebidos por ADMA em cada núcleo do SPU2 (depuração).
+    pub fn adma_blocks(&self) -> [u64; 2] {
+        self.bus.hw.spu2.adma_blocks
     }
 
     /// Lê agora o quadro que o GS está exibindo.

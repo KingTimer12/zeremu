@@ -197,7 +197,7 @@ fn run_bios(
         r.syscalls
     ));
     detail.push(format!(
-        "parou com EE em {:#010x} e IOP em {:#010x}; {}{} registradores de E/S ainda sem emulação (SPU2, VIF, IPU...)",
+        "parou com EE em {:#010x} e IOP em {:#010x}; {}{} registradores de E/S ainda sem emulação",
         r.pc,
         r.iop_pc,
         m.bus.unknown_io.len(),

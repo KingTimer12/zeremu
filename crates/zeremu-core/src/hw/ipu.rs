@@ -252,6 +252,21 @@ pub(crate) struct Ipu {
     out_fifo: [u32; 4],
 }
 
+impl Ipu {
+    /// Resumo do estado (depuração).
+    pub(crate) fn debug(&self) -> String {
+        format!(
+            "IPU ctrl={:x} pendente={:?} entrada={}B pos={} saída={}B lida={}",
+            self.read_ctrl(),
+            self.pending.map(|p| p.cmd),
+            self.input.len(),
+            self.pos,
+            self.out.len(),
+            self.out_pos
+        )
+    }
+}
+
 impl Default for Ipu {
     fn default() -> Self {
         Self {
@@ -335,7 +350,11 @@ impl Ipu {
 
     /// Quanto o DMA4 ainda pode entregar: a IPU guarda no máximo 10 quadwords (FIFO + janela).
     pub(crate) fn space_qwords(&self) -> usize {
-        10usize.saturating_sub(self.unconsumed_qwords())
+        let free = 10usize.saturating_sub(self.unconsumed_qwords());
+        // Um comando esperando dados consome a FIFO aos poucos no hardware (o CSC precisa de
+        // 24 qwords por macrobloco, um macrobloco do BDEC pode passar de 10): continua
+        // entregando um qword por vez até ele terminar.
+        if self.pending.is_some() { free.max(1) } else { free }
     }
 
     pub(crate) fn read_ctrl(&self) -> u32 {
@@ -662,8 +681,14 @@ impl Ipu {
         };
         match res {
             Ok(v) => {
-                self.pos = base * 8 + r.bit_position() as usize;
-                self.cmd_data = v;
+                let end = base * 8 + r.bit_position() as usize;
+                // Como no hardware: o tamanho do código nos 16 bits de cima e o valor (com
+                // sinal, em 16 bits) nos de baixo. Jogos usam o tamanho; com ele zerado o
+                // decodificador deles descarta o resto do slice.
+                let len = (end - self.pos) as u32;
+                self.pos = end;
+                self.cmd_data = (v & 0xFFFF) | (len << 16);
+                self.ecd = self.cmd_data == 0;
                 Step::Done
             }
             Err(_) => self.fail(),
@@ -937,12 +962,13 @@ mod tests {
         let mut ipu = Ipu::default();
         // incremento 1 ('1'), depois motion_code -1 ('011') e +2 ('0010')
         feed_bytes(&mut ipu, &bits(&[(1, 1), (0b011, 3), (0b0010, 4)]));
+        // DATA: tamanho do código em cima, valor de 16 bits com sinal embaixo
         ipu.command(0x3000_0000);
-        assert_eq!(ipu.read_cmd(), 1);
+        assert_eq!(ipu.read_cmd(), 1 << 16 | 1);
         ipu.command(0x3000_0000 | (2 << 26));
-        assert_eq!(ipu.read_cmd() as i32, -1);
+        assert_eq!(ipu.read_cmd(), 3 << 16 | 0xFFFF);
         ipu.command(0x3000_0000 | (2 << 26));
-        assert_eq!(ipu.read_cmd() as i32, 2);
+        assert_eq!(ipu.read_cmd(), 4 << 16 | 2);
     }
 
     #[test]
@@ -963,5 +989,31 @@ mod tests {
         ipu.command(5);
         assert_eq!(ipu.read_bp() & 0x7F, 5);
         assert_eq!(ipu.out_qwords(), 0);
+    }
+}
+
+#[cfg(test)]
+mod dma_tests {
+    use crate::bus::Bus;
+
+    #[test]
+    fn csc_pulls_whole_macroblocks_through_dma4_and_out_through_dma3() {
+        let mut bus = Bus::new();
+        // Dois macroblocos 4:2:0 crus (384 bytes cada): Y=128, Cb=Cr=128 (cinza).
+        for i in 0..(2 * 384 / 16) {
+            bus.write128(0x10_0000 + 16 * i, u128::from_le_bytes([128; 16]));
+        }
+        bus.write32(0x1000_E000, 1);
+        bus.write32(0x1000_B010, 0x20_0000);
+        bus.write32(0x1000_B020, 128);
+        bus.write32(0x1000_B000, 0x100);
+        bus.write32(0x1000_B410, 0x10_0000);
+        bus.write32(0x1000_B420, 48);
+        bus.write32(0x1000_B400, 0x101);
+        bus.write32(0x1000_2000, 0x7000_0002);
+        assert_eq!(bus.read32(0x1000_B420), 0, "DMA4 entregou tudo");
+        assert_eq!(bus.read32(0x1000_B020), 0, "DMA3 recebeu 2 x 64 qwords");
+        assert_eq!(bus.read32(0x20_0000) & 0x00FF_FFFF, 0x0082_8282);
+        assert_eq!(bus.read32(0x20_0000 + 2 * 1024 - 4) & 0x00FF_FFFF, 0x0082_8282);
     }
 }

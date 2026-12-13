@@ -6,6 +6,7 @@ mod ipu;
 pub mod memcard;
 pub mod pad;
 mod sio2;
+mod spu2;
 mod timers;
 pub(crate) mod vif;
 
@@ -80,6 +81,7 @@ pub(crate) struct Hw {
     pub(crate) iop_timers: [IopTimer; 6],
     pub cdvd: cdvd::Cdvd,
     pub sio2: sio2::Sio2,
+    pub(crate) spu2: spu2::Spu2,
     pub iop_tty: Tty,
     // Registradores sem comportamento próprio: guardam o que foi escrito.
     ee_regs: HashMap<u32, u32>,
@@ -299,9 +301,8 @@ impl Bus {
         if let Some(v) = hw.sio2.read(p) {
             return v;
         }
-        // SPU2: STATX dos dois núcleos sempre "pronto para DMA"
-        if p == 0x1F90_0344 || p == 0x1F90_0744 {
-            return 0x80;
+        if spu2::Spu2::owns(p) {
+            return self.spu2_read(p, width);
         }
         if let Some(v) = hw.iop_dma.read(p).or_else(|| hw.sif.iop_read(p)) {
             return v;
@@ -342,8 +343,12 @@ impl Bus {
             }
             _ => {}
         }
+        if spu2::Spu2::owns(p) {
+            self.spu2_write(p, v, width);
+            return;
+        }
         if let Some((n, off)) = IopTimer::index(p) {
-            hw.iop_timers[n].write(off, v);
+            self.hw.iop_timers[n].write(off, v);
             return;
         }
         if let Some(done) = hw.sio2.write(p, v) {
@@ -400,6 +405,7 @@ impl Bus {
                 }
             }
         }
+        self.spu2_tick(iop);
         self.vblank_tick(ee_cycles);
         self.sif0_ee_pump();
         self.sif1_iop_pump();

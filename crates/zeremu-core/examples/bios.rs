@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
     let mut total = 0;
+    let mut audio: Vec<[i16; 2]> = Vec::new();
     // `ZEREMU_PAD=2800:40,2810:0`: botões (bits do protocolo) a partir do milhão indicado.
     let pad = schedule("ZEREMU_PAD");
     // `ZEREMU_SNAP=2800,2900`: salva o último quadro em `snap-<milhão>.ppm`.
@@ -91,6 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let r = m.run(1_000_000, &cancel);
+        m.take_audio(&mut audio);
         total += 1;
         if snaps.iter().any(|(at, _)| *at == total)
             && let Some(f) = &last
@@ -174,6 +176,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             break;
         }
+    }
+    let loud = audio.iter().filter(|s| s[0] != 0 || s[1] != 0).count();
+    println!(
+        "áudio: {} amostras ({:.1} s), {loud} não silenciosas, ADMA {:?}",
+        audio.len(),
+        audio.len() as f64 / 48_000.0,
+        m.adma_blocks()
+    );
+    // `ZEREMU_WAV=saida.wav`: grava o áudio gerado.
+    if let Ok(path) = std::env::var("ZEREMU_WAV") {
+        let data: Vec<u8> = audio.iter().flatten().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0002_0001, 48_000, 48_000 * 4, 0x0010_0004] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(&path, wav)?;
+        println!("áudio salvo em {path}");
+    }
+    // `ZEREMU_RAMDUMP=arquivo`: grava os 32 MiB de RAM do EE.
+    if let Ok(path) = std::env::var("ZEREMU_RAMDUMP") {
+        let ram: Vec<u8> = (0..0x200_0000u32 / 4)
+            .flat_map(|i| m.bus.read32(i * 4).to_le_bytes())
+            .collect();
+        std::fs::write(&path, ram)?;
     }
     println!("syscalls: {:x?}", m.syscall_hist);
     let (prims, pixels) = m.gs_stats();
