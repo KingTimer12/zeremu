@@ -20,6 +20,7 @@ const EE_BASES: [u32; 10] = [
     0x1000_D400,
 ];
 
+pub(crate) const EE_GIF: usize = 2;
 pub(crate) const EE_SIF0: usize = 5;
 pub(crate) const EE_SIF1: usize = 6;
 const EE_SPR_FROM: usize = 8;
@@ -390,6 +391,19 @@ impl Bus {
             }
             EE_SIF1 => self.sif1_ee_transfer(),
             EE_SPR_FROM | EE_SPR_TO => self.spr_transfer(ch),
+            EE_GIF => {
+                let words = self.source_words(EE_GIF, false);
+                for q in words.as_chunks::<4>().0 {
+                    let v = q
+                        .iter()
+                        .rev()
+                        .fold(0u128, |acc, &w| (acc << 32) | u128::from(w));
+                    self.hw.gs.gif_write(2, v);
+                }
+                self.gs_irq();
+                self.ee_dma_finish(ch);
+            }
+
             _ => self.ee_dma_finish(ch),
         }
     }
@@ -417,6 +431,86 @@ impl Bus {
             }
         }
         self.ee_dma_finish(ch);
+    }
+
+    /// Lê todos os dados de um canal de origem (modo normal ou chain). Com `tte`, a metade de
+    /// cima de cada tag também é entregue (o VIF a lê como códigos).
+    fn source_words(&mut self, ch: usize, tte: bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        let chcr = self.hw.dmac.chans[ch].chcr;
+        let chain = (chcr >> 2) & 3 == 1;
+        let mut end = !chain;
+        for _ in 0..MAX_TAGS {
+            let c = self.hw.dmac.chans[ch];
+            for i in 0..c.qwc {
+                let q = self.read128(c.madr.wrapping_add(i * 16));
+                out.extend((0..4).map(|w| (q >> (32 * w)) as u32));
+            }
+            {
+                let c = &mut self.hw.dmac.chans[ch];
+                c.madr = c.madr.wrapping_add(c.qwc * 16);
+                c.qwc = 0;
+            }
+            if end {
+                break;
+            }
+            let raw = self.read128(c.tadr);
+            let tag = Tag::parse(raw as u64);
+            if tte && chcr & CHCR_TTE != 0 {
+                out.push((raw >> 64) as u32);
+                out.push((raw >> 96) as u32);
+            }
+            let c = &mut self.hw.dmac.chans[ch];
+            c.chcr = (c.chcr & 0xFFFF) | ((raw as u32) & 0xFFFF_0000);
+            c.qwc = tag.qwc;
+            let after = c.tadr.wrapping_add(16);
+            let asp = ((c.chcr >> 4) & 3) as usize;
+            match tag.id {
+                0 => {
+                    c.madr = tag.addr;
+                    c.tadr = after;
+                    end = true;
+                }
+                1 => {
+                    c.madr = after;
+                    c.tadr = after.wrapping_add(tag.qwc * 16);
+                }
+                2 => {
+                    c.madr = after;
+                    c.tadr = tag.addr;
+                }
+                3 | 4 => {
+                    c.madr = tag.addr;
+                    c.tadr = after;
+                }
+                5 => {
+                    c.madr = after;
+                    if asp < 2 {
+                        c.asr[asp] = after.wrapping_add(tag.qwc * 16);
+                        c.chcr = (c.chcr & !0x30) | (((asp as u32) + 1) << 4);
+                    }
+                    c.tadr = tag.addr;
+                }
+                6 => {
+                    c.madr = after;
+                    if asp > 0 {
+                        c.tadr = c.asr[asp - 1];
+                        c.chcr = (c.chcr & !0x30) | (((asp as u32) - 1) << 4);
+                    } else {
+                        c.tadr = after;
+                        end = true;
+                    }
+                }
+                _ => {
+                    c.madr = after;
+                    end = true;
+                }
+            }
+            if tag.irq && chcr & CHCR_TIE != 0 {
+                end = true;
+            }
+        }
+        out
     }
 
     fn push_qwords_sif1(&mut self, madr: u32, qwc: u32) {

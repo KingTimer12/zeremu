@@ -46,76 +46,6 @@ impl Tty {
     }
 }
 
-/// Registradores privilegiados do GS (o resto do GS ainda não existe).
-#[derive(Debug)]
-pub(crate) struct GsPriv {
-    regs: [u64; 16],
-    csr: u64,
-    imr: u64,
-    siglblid: u64,
-    /// O campo (par/ímpar) do entrelaçado, que alterna a cada quadro.
-    field: bool,
-}
-
-impl Default for GsPriv {
-    fn default() -> Self {
-        Self {
-            regs: [0; 16],
-            csr: 0,
-            imr: 0x7F00,
-            siglblid: 0,
-            field: false,
-        }
-    }
-}
-
-impl GsPriv {
-    fn read(&self, p: u32) -> u32 {
-        let high = p & 4 != 0;
-        let v = if p >= 0x1200_1000 {
-            match p & 0xF8 {
-                0x00 => {
-                    // FIFO vazia, revisão 0x1B, id 0x55
-                    self.csr | (u64::from(self.field) << 13) | 0x551B_4000
-                }
-                0x10 => self.imr,
-                0x40 => self.siglblid,
-                _ => 0,
-            }
-        } else {
-            self.regs[((p >> 4) & 0xF) as usize]
-        };
-        if high { (v >> 32) as u32 } else { v as u32 }
-    }
-
-    fn write(&mut self, p: u32, v: u32) {
-        let high = p & 4 != 0;
-        let put = |r: &mut u64| {
-            *r = if high {
-                (*r & 0xFFFF_FFFF) | (u64::from(v) << 32)
-            } else {
-                (*r & !0xFFFF_FFFF) | u64::from(v)
-            };
-        };
-        if p >= 0x1200_1000 {
-            match p & 0xF8 {
-                0x00 if !high => {
-                    if v & 0x200 != 0 {
-                        self.csr = 0;
-                    }
-                    // SIGNAL/FINISH/HSINT/VSINT/EDWINT: escrever 1 limpa
-                    self.csr &= !u64::from(v & 0x1F);
-                }
-                0x10 => put(&mut self.imr),
-                0x40 => put(&mut self.siglblid),
-                _ => {}
-            }
-        } else {
-            put(&mut self.regs[((p >> 4) & 0xF) as usize]);
-        }
-    }
-}
-
 /// Todo o hardware fora das CPUs e das memórias.
 #[derive(Debug, Default)]
 pub(crate) struct Hw {
@@ -127,7 +57,9 @@ pub(crate) struct Hw {
     mch_ricm: u32,
     mch_drd: u32,
     rdram_sdevid: u32,
-    gs: GsPriv,
+    pub gs: crate::gs::Gs,
+    /// Palavras escritas na FIFO do GIF (0x10006000) esperando completar um quadword.
+    gif_fifo: [u32; 4],
     pub sif: dma::Sif,
     pub ee_tty: Tty,
     // IOP
@@ -149,6 +81,10 @@ pub(crate) struct Hw {
     iop_frac: u64,
     /// Quadros completos desde o boot.
     pub frames: u64,
+    /// Ler o quadro exibido a cada vblank (desligado sem tela, para poupar tempo).
+    pub video: bool,
+    /// Último quadro lido do GS no vblank.
+    pub frame: Option<crate::gs::Frame>,
     /// Eventos recentes de DMA/SIF (depuração).
     pub events: std::collections::VecDeque<String>,
 }
@@ -220,7 +156,7 @@ impl Bus {
             0x1000_F010 => hw.intc_mask,
             0x1000_F430 => hw.mch_ricm,
             0x1000_F440 => hw.mch_read_drd(),
-            0x1200_0000..0x1200_2000 => hw.gs.read(a),
+            0x1200_0000..0x1200_2000 => hw.gs.priv_read(a),
             // ROM1/ROM2 (DVD player, fontes chinesas): ausentes neste modelo
             0x1E00_0000..0x1E40_0000 => 0,
             _ => {
@@ -261,7 +197,22 @@ impl Bus {
             0x1000_F410 => {
                 hw.ee_regs.insert(a, v & !0x8000_0000);
             }
-            0x1200_0000..0x1200_2000 => hw.gs.write(a, v),
+            0x1200_0000..0x1200_2000 => {
+                hw.gs.priv_write(a, v);
+                self.gs_irq();
+            }
+            0x1000_6000..0x1000_6010 => {
+                hw.gif_fifo[((a >> 2) & 3) as usize] = v;
+                if a & 0xF == 0xC {
+                    let f = hw.gif_fifo;
+                    let q = f
+                        .iter()
+                        .rev()
+                        .fold(0u128, |acc, &w| (acc << 32) | u128::from(w));
+                    hw.gs.gif_write(2, q);
+                    self.gs_irq();
+                }
+            }
             _ => {
                 if let Some(started) = hw.dmac.write(a, v) {
                     if let Some(ch) = started {
@@ -396,6 +347,13 @@ impl Bus {
         self.sif1_iop_pump();
     }
 
+    /// Repassa ao INTC uma interrupção pendente do GS.
+    pub(crate) fn gs_irq(&mut self) {
+        if std::mem::take(&mut self.hw.gs.irq) {
+            self.hw.intc_stat |= 1 << INTC_GS;
+        }
+    }
+
     fn vblank_tick(&mut self, ee_cycles: u64) {
         let hw = &mut self.hw;
         let frame = if hw.pal { FRAME_PAL } else { FRAME_NTSC };
@@ -405,8 +363,11 @@ impl Bus {
             hw.in_vblank = true;
             hw.intc_stat |= 1 << INTC_VBLANK_ON;
             hw.i_stat |= 1 << IOP_VBLANK_ON;
-            hw.gs.csr |= 1 << 3; // VSINT
-            if hw.gs.imr & (1 << 11) == 0 {
+            hw.gs.raise(3); // VSINT
+            if hw.video {
+                hw.frame = hw.gs.display_frame();
+            }
+            if std::mem::take(&mut hw.gs.irq) {
                 hw.intc_stat |= 1 << INTC_GS;
             }
         }

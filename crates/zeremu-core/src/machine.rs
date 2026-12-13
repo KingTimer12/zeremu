@@ -163,6 +163,26 @@ impl Machine {
         (self.bus.hw.ee_tty.take(), self.bus.hw.iop_tty.take())
     }
 
+    /// Liga a leitura do quadro exibido a cada vblank.
+    pub fn enable_video(&mut self) {
+        self.bus.hw.video = true;
+    }
+
+    /// Último quadro exibido pelo GS, se houver um novo desde a última chamada.
+    pub fn take_frame(&mut self) -> Option<crate::gs::Frame> {
+        self.bus.hw.frame.take()
+    }
+
+    /// Lê agora o quadro que o GS está exibindo.
+    pub fn current_frame(&self) -> Option<crate::gs::Frame> {
+        self.bus.hw.gs.display_frame()
+    }
+
+    /// Primitivas e pixels desenhados pelo GS desde o boot.
+    pub fn gs_stats(&self) -> (u64, u64) {
+        (self.bus.hw.gs.prims, self.bus.hw.gs.pixels)
+    }
+
     /// Carrega o ELF e aponta o PC para o ponto de entrada (boot rápido, sem BIOS).
     pub fn boot_elf(&mut self, elf: &Elf) {
         for s in &elf.segments {

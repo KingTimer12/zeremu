@@ -87,6 +87,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!("syscalls: {:x?}", m.syscall_hist);
+    let (prims, pixels) = m.gs_stats();
+    println!("GS: {prims} primitivas, {pixels} pixels");
+    if let Ok(path) = std::env::var("ZEREMU_FRAME") {
+        match m.current_frame() {
+            Some(f) => {
+                // PPM binário: simples de abrir em qualquer visualizador.
+                let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
+                for px in f.rgba.as_chunks::<4>().0 {
+                    out.extend_from_slice(&px[..3]);
+                }
+                std::fs::write(&path, out)?;
+                println!("quadro {}x{} salvo em {path}", f.width, f.height);
+            }
+            None => println!("GS sem saída de vídeo ligada"),
+        }
+    }
     println!("{}", m.debug_state());
     if std::env::var_os("ZEREMU_EVENTS").is_some() {
         for e in m.debug_events() {
