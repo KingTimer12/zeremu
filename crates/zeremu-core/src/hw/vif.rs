@@ -38,6 +38,8 @@ pub(crate) struct Vif {
     pub unpacks: u64,
     pub mscals: u64,
     pub mpgs: u64,
+    /// Contagem de cada comando (depuração).
+    pub cmds: Vec<u64>,
 }
 
 /// Palavras de dados de um UNPACK com `num` vetores escritos.
@@ -79,6 +81,10 @@ impl Bus {
         let imm = w & 0xFFFF;
         let num = (w >> 16) & 0xFF;
         let v = &mut self.hw.vif1;
+        if v.cmds.is_empty() {
+            v.cmds = vec![0; 128];
+        }
+        v.cmds[cmd as usize] += 1;
         v.code = w;
         v.buf.clear();
         v.need = 0;
@@ -267,7 +273,17 @@ impl Bus {
 
     /// Dispara o microprograma do VU1 (`None` = continua de onde parou).
     pub(crate) fn vu1_start(&mut self, addr: Option<u32>) {
-        let _ = addr;
+        let Bus { vu, hw, .. } = self;
+        let (code, data) = vu[VU1_CODE..VU1_DATA + VU1_DATA_SIZE].split_at_mut(VU1_CODE_SIZE);
+        let mut io = crate::vu::VuIo {
+            code,
+            data,
+            gs: Some(&mut hw.gs),
+            top: hw.vif1.top,
+            itop: hw.vif1.itop,
+        };
+        hw.vu1.run(addr, &mut io);
+        self.gs_irq();
     }
 }
 

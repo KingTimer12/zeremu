@@ -60,6 +60,7 @@ pub(crate) struct Hw {
     rdram_sdevid: u32,
     pub gs: crate::gs::Gs,
     pub(crate) vif1: vif::Vif,
+    pub vu1: crate::vu::Vu,
     /// Palavras escritas na FIFO do GIF (0x10006000) esperando completar um quadword.
     gif_fifo: [u32; 4],
     pub sif: dma::Sif,
@@ -83,6 +84,10 @@ pub(crate) struct Hw {
     iop_frac: u64,
     /// Quadros completos desde o boot.
     pub frames: u64,
+    /// Endereço físico de E/S vigiado: uma escrita nele liga `watch_hit` (depuração).
+    pub watch: Option<u32>,
+    pub watch_hit: bool,
+    pub watch_val: u32,
     /// Ler o quadro exibido a cada vblank (desligado sem tela, para poupar tempo).
     pub video: bool,
     /// Último quadro lido do GS no vblank.
@@ -182,6 +187,10 @@ impl Bus {
         }
         let v = merge(0, v, p, width);
         let hw = &mut self.hw;
+        if hw.watch == Some(a) && v != 0 {
+            hw.watch_hit = true;
+            hw.watch_val = v;
+        }
         match a {
             0x1000_0000..0x1000_2000 => {
                 hw.ee_timers[((a >> 11) & 3) as usize].write(a & 0x30, v);

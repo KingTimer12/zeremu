@@ -25,18 +25,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     m.break_at_pc = std::env::var("ZEREMU_BREAK_PC")
         .ok()
         .and_then(|v| u32::from_str_radix(&v, 16).ok());
+    m.watch_io(
+        std::env::var("ZEREMU_WATCH")
+            .ok()
+            .and_then(|v| u32::from_str_radix(&v, 16).ok()),
+    );
+    m.enable_video();
+    let (mut lit, mut dark) = (0u32, 0u32);
+    let mut last = None;
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
     let mut total = 0;
     while total < millions {
         let r = m.run(1_000_000, &cancel);
         total += 1;
+        if let Some(f) = m.take_frame() {
+            if f.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] | p[1] | p[2] != 0)
+            {
+                lit += 1;
+            } else {
+                dark += 1;
+            }
+            last = Some(f);
+        }
         let (ee, iop) = m.take_tty();
         if !ee.is_empty() {
             print!("{ee}");
         }
         if !iop.is_empty() {
             print!("{iop}");
+        }
+        if r.stop == zeremu_core::StopReason::Breakpoint && m.break_at_pc.is_none() {
+            println!(
+                "W {total}M v={:08x} pc={:08x} ra={:08x} regs={:x?}",
+                m.watch_value(),
+                m.cpu.pc,
+                m.cpu.r(31) as u32,
+                &m.cpu.gpr.map(|r| r as u32)[2..8]
+            );
+            continue;
         }
         if total % 50 == 0 || r.stop != zeremu_core::StopReason::StepLimit {
             println!(
@@ -88,9 +119,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("syscalls: {:x?}", m.syscall_hist);
     let (prims, pixels) = m.gs_stats();
+    println!("{}", m.gs_debug());
+    println!("quadros no vblank (amostrados): {lit} com imagem, {dark} pretos");
+    println!("comandos VIF1: {:x?}", m.vif_cmds());
     println!("GS: {prims} primitivas, {pixels} pixels; {}", m.vif_stats());
     if let Ok(path) = std::env::var("ZEREMU_FRAME") {
-        match m.current_frame() {
+        let fb = std::env::var("ZEREMU_FBP")
+            .ok()
+            .and_then(|v| u32::from_str_radix(&v, 16).ok());
+        match fb.map(|p| m.read_fb(p, 10, 640, 256)).or(last) {
             Some(f) => {
                 // PPM binário: simples de abrir em qualquer visualizador.
                 let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();

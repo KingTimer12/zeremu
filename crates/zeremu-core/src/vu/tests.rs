@@ -1,0 +1,110 @@
+use super::*;
+
+const NOP_U: u32 = 0x0000_02FF;
+const NOP_L: u32 = 0x8000_033C;
+const E_BIT: u32 = 1 << 30;
+const XYZW: u32 = 0xF << 21;
+
+/// Monta o programa (pares upper, lower) na memória de código.
+fn code(prog: &[(u32, u32)]) -> Vec<u8> {
+    let mut c = vec![0u8; 0x4000];
+    for (i, (u, l)) in prog.iter().enumerate() {
+        c[i * 8..i * 8 + 4].copy_from_slice(&l.to_le_bytes());
+        c[i * 8 + 4..i * 8 + 8].copy_from_slice(&u.to_le_bytes());
+    }
+    c
+}
+
+fn run(prog: &[(u32, u32)], data: &mut [u8], gs: Option<&mut Gs>) -> Vu {
+    let c = code(prog);
+    let mut vu = Vu::default();
+    let mut io = VuIo {
+        code: &c,
+        data,
+        gs,
+        top: 0,
+        itop: 0,
+    };
+    vu.run(Some(0), &mut io);
+    vu
+}
+
+fn word(data: &[u8], i: usize) -> f32 {
+    f32::from_bits(u32::from_le_bytes(
+        data[i * 4..i * 4 + 4].try_into().unwrap(),
+    ))
+}
+
+#[test]
+fn load_add_store_and_stop_on_e_bit() {
+    let mut data = vec![0u8; 0x4000];
+    for (k, v) in [1.0f32, 2.0, 3.0, 4.0].iter().enumerate() {
+        data[k * 4..k * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    let add = XYZW | (1 << 16) | (1 << 11) | (2 << 6) | 0x28;
+    let lq = XYZW | (1 << 16);
+    let sq = (1 << 25) | XYZW | (2 << 11) | 1;
+    let vu = run(
+        &[
+            (NOP_U, lq),
+            (add, NOP_L),
+            (NOP_U | E_BIT, sq),
+            (NOP_U, NOP_L),
+        ],
+        &mut data,
+        None,
+    );
+    assert_eq!(
+        [
+            word(&data, 4),
+            word(&data, 5),
+            word(&data, 6),
+            word(&data, 7)
+        ],
+        [2.0, 4.0, 6.0, 8.0]
+    );
+    assert_eq!(vu.steps, 4);
+}
+
+#[test]
+fn integer_loop_with_branch_delay_slot() {
+    let mut data = vec![0u8; 0x4000];
+    let iaddiu = (0x08 << 25) | (1 << 16) | 3; // vi1 = 3
+    let isubiu = (0x09 << 25) | (1 << 16) | (1 << 11) | 1; // vi1 -= 1
+    let iaddiu2 = (0x08 << 25) | (2 << 16) | (2 << 11) | 1; // vi2 += 1 (no delay slot)
+    let ibne = (0x29 << 25) | (1 << 11) | (0x7FE); // volta 2 instruções
+    let vu = run(
+        &[
+            (NOP_U, iaddiu),
+            (NOP_U, isubiu),
+            (NOP_U, ibne),
+            (NOP_U, iaddiu2),
+            (NOP_U | E_BIT, NOP_L),
+            (NOP_U, NOP_L),
+        ],
+        &mut data,
+        None,
+    );
+    assert_eq!(vu.vi[1], 0);
+    assert_eq!(vu.vi[2], 3);
+}
+
+#[test]
+fn xgkick_sends_packet_to_gs() {
+    let mut data = vec![0u8; 0x4000];
+    // GIFtag NLOOP=1 EOP A+D, depois FINISH
+    let tag: u128 = 1 | (1 << 15) | (1 << 60) | (0xE << 64);
+    let ad: u128 = 0x61 << 64;
+    data[0..16].copy_from_slice(&tag.to_le_bytes());
+    data[16..32].copy_from_slice(&ad.to_le_bytes());
+    let xgkick = 0x8000_0000 | 0x6FC; // ext 0x6C
+    let mut gs = Gs::default();
+    gs.imr = 0;
+    let vu = run(
+        &[(NOP_U | E_BIT, xgkick), (NOP_U, NOP_L)],
+        &mut data,
+        Some(&mut gs),
+    );
+    assert_eq!(vu.kicks, 1);
+    assert_ne!(gs.csr & 2, 0);
+}

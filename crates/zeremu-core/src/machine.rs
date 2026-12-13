@@ -178,13 +178,72 @@ impl Machine {
         self.bus.hw.gs.display_frame()
     }
 
+    /// Para com [`StopReason::Breakpoint`] na próxima escrita do EE no endereço físico de E/S `a`.
+    pub fn watch_io(&mut self, a: Option<u32>) {
+        self.bus.hw.watch = a;
+    }
+
+    /// Último valor escrito no endereço vigiado.
+    pub fn watch_value(&self) -> u32 {
+        self.bus.hw.watch_val
+    }
+
+    /// Lê um retângulo PSMCT32 da memória do GS (depuração).
+    pub fn read_fb(&self, fbp: u32, fbw: u32, width: u32, height: u32) -> crate::gs::Frame {
+        let g = &self.bus.hw.gs;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let c = g.read_pixel(crate::gs::swizzle::PSMCT32, fbp * 32, fbw, x, y);
+                rgba.extend_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8, 255]);
+            }
+        }
+        crate::gs::Frame {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    /// Registradores de vídeo do GS (depuração).
+    pub fn gs_debug(&self) -> String {
+        let g = &self.bus.hw.gs;
+        let nz = g.vram.iter().filter(|&&b| b != 0).count();
+        format!(
+            "GS pmode={:x} smode2={:x} dispfb1={:x} display1={:x} dispfb2={:x} display2={:x} bg={:x} | \
+             frame1={:x} frame2={:x} zbuf1={:x} scissor1={:x} xyoff1={:x} prim={:x} | vram não nula {nz} bytes",
+            g.pregs[0],
+            g.pregs[2],
+            g.pregs[7],
+            g.pregs[8],
+            g.pregs[9],
+            g.pregs[10],
+            g.pregs[14],
+            g.regs[0x4C],
+            g.regs[0x4D],
+            g.regs[0x4E],
+            g.regs[0x40],
+            g.regs[0x18],
+            g.regs[0]
+        )
+    }
+
     /// Resumo do VIF1 (depuração).
     pub fn vif_stats(&self) -> String {
         let v = &self.bus.hw.vif1;
         format!(
-            "VIF1: {} qw DIRECT, {} UNPACK, {} MPG, {} MSCAL",
-            v.direct_qw, v.unpacks, v.mpgs, v.mscals
+            "VIF1: {} qw DIRECT, {} UNPACK, {} MPG, {} MSCAL; VU1: {} instruções, {} XGKICK",
+            v.direct_qw, v.unpacks, v.mpgs, v.mscals, self.bus.hw.vu1.steps, self.bus.hw.vu1.kicks
         )
+    }
+
+    /// Comandos VIF1 vistos (código, quantidade).
+    pub fn vif_cmds(&self) -> Vec<(u32, u64)> {
+        let c = &self.bus.hw.vif1.cmds;
+        (0..c.len() as u32)
+            .filter(|&i| c[i as usize] > 0)
+            .map(|i| (i, c[i as usize]))
+            .collect()
     }
 
     /// Primitivas e pixels desenhados pelo GS desde o boot.
@@ -254,7 +313,9 @@ impl Machine {
                 for _ in 0..IOP_DIVIDER {
                     let hw = &self.bus.hw;
                     self.cpu.poll_interrupts(hw.ee_int0(), hw.ee_int1());
-                    if self.break_at_pc == Some(self.cpu.pc) {
+                    if self.break_at_pc == Some(self.cpu.pc)
+                        || std::mem::take(&mut self.bus.hw.watch_hit)
+                    {
                         break 'run StopReason::Breakpoint;
                     }
                     match self.cpu.step(&mut self.bus) {
