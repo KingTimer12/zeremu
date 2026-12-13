@@ -23,6 +23,8 @@ const EE_BASES: [u32; 10] = [
 pub(crate) const EE_VIF0: usize = 0;
 pub(crate) const EE_VIF1: usize = 1;
 pub(crate) const EE_GIF: usize = 2;
+const EE_IPU_FROM: usize = 3;
+const EE_IPU_TO: usize = 4;
 pub(crate) const EE_SIF0: usize = 5;
 pub(crate) const EE_SIF1: usize = 6;
 const EE_SPR_FROM: usize = 8;
@@ -401,6 +403,15 @@ impl Bus {
                 self.sif0_ee_pump();
             }
             EE_SIF1 => self.sif1_ee_transfer(),
+            EE_IPU_FROM => self.ipu_pump(),
+            EE_IPU_TO if (c.chcr >> 2) & 3 == 1 => {
+                // lista de tags: entregue de uma vez, sem controle de fluxo
+                let words = self.source_words(EE_IPU_TO, false);
+                self.hw.ipu.feed(&words);
+                self.ee_dma_finish(EE_IPU_TO);
+                self.ipu_pump();
+            }
+            EE_IPU_TO => self.ipu_pump(),
             EE_SPR_FROM | EE_SPR_TO => self.spr_transfer(ch),
             EE_VIF0 | EE_VIF1 => {
                 let words = self.source_words(ch, true);
@@ -421,6 +432,54 @@ impl Bus {
             }
 
             _ => self.ee_dma_finish(ch),
+        }
+    }
+
+    /// Roda o comando pendente da IPU e leva a saída que houver ao DMA3, se estiver ligado.
+    pub(crate) fn ipu_pump(&mut self) {
+        loop {
+            self.hw.ipu.run();
+            // DMA4 (modo normal): só entrega o que cabe na FIFO da IPU
+            let c = self.hw.dmac.chans[EE_IPU_TO];
+            if c.chcr & CHCR_STR == 0 || (c.chcr >> 2) & 3 != 0 || c.qwc == 0 {
+                break;
+            }
+            let n = (self.hw.ipu.space_qwords() as u32).min(c.qwc);
+            if n == 0 {
+                break;
+            }
+            let mut words = Vec::with_capacity(n as usize * 4);
+            for i in 0..n {
+                let q = self.read128(dma_addr(c.madr.wrapping_add(i * 16)));
+                words.extend((0..4).map(|w| (q >> (32 * w)) as u32));
+            }
+            self.hw.ipu.feed(&words);
+            let c = &mut self.hw.dmac.chans[EE_IPU_TO];
+            c.madr = c.madr.wrapping_add(n * 16);
+            c.qwc -= n;
+            if c.qwc == 0 {
+                self.ee_dma_finish(EE_IPU_TO);
+                break;
+            }
+        }
+        let c = self.hw.dmac.chans[EE_IPU_FROM];
+        if c.chcr & CHCR_STR == 0 {
+            return;
+        }
+        let (mut madr, mut qwc) = (c.madr, c.qwc);
+        while qwc > 0 {
+            let Some(q) = self.hw.ipu.pop_qword() else {
+                break;
+            };
+            self.write128(dma_addr(madr), q);
+            madr = madr.wrapping_add(16);
+            qwc -= 1;
+        }
+        let c = &mut self.hw.dmac.chans[EE_IPU_FROM];
+        c.madr = madr;
+        c.qwc = qwc;
+        if qwc == 0 {
+            self.ee_dma_finish(EE_IPU_FROM);
         }
     }
 

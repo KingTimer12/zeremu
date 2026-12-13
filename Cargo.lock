@@ -980,6 +980,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "oxideav-mpeg12video"
+version = "0.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e768f806de06a28efb5b8729d8e89a3e29329ab68d5ffa85b71d6df91227d407"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2133,6 +2153,8 @@ dependencies = [
 name = "zeremu-core"
 version = "0.1.0"
 dependencies = [
+ "oxideav-core",
+ "oxideav-mpeg12video",
  "thiserror",
 ]
 

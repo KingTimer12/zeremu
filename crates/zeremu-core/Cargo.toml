@@ -6,6 +6,8 @@ description = "Núcleo do zeremu: leitura de disco PS2, BIOS, ELF, barramento e 
 
 [dependencies]
 thiserror.workspace = true
+oxideav-mpeg12video.workspace = true
+oxideav-core.workspace = true
 
 [lints]
 workspace = true

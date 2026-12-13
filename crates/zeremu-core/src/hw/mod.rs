@@ -2,6 +2,7 @@
 
 pub mod cdvd;
 mod dma;
+mod ipu;
 pub mod memcard;
 pub mod pad;
 mod sio2;
@@ -69,6 +70,7 @@ pub(crate) struct Hw {
     /// Palavras escritas na FIFO do GIF (0x10006000) esperando completar um quadword.
     gif_fifo: [u32; 4],
     pub sif: dma::Sif,
+    pub(crate) ipu: ipu::Ipu,
     pub ee_tty: Tty,
     // IOP
     pub i_stat: u32,
@@ -164,6 +166,12 @@ impl Bus {
         let hw = &mut self.hw;
         let v = match a {
             0x1000_0000..0x1000_2000 => hw.ee_timers[((a >> 11) & 3) as usize].read(a & 0x30),
+            0x1000_7000..0x1000_7010 => hw.ipu.read_fifo_word((a >> 2) & 3),
+            0x1000_2000 => hw.ipu.read_cmd(),
+            0x1000_2004 | 0x1000_2034 => u32::from(hw.ipu.busy()) << 31,
+            0x1000_2010 => hw.ipu.read_ctrl(),
+            0x1000_2020 => hw.ipu.read_bp(),
+            0x1000_2030 => hw.ipu.top(),
             0x1000_F000 => hw.intc_stat,
             0x1000_F010 => hw.intc_mask,
             0x1000_F430 => hw.mch_ricm,
@@ -199,6 +207,20 @@ impl Bus {
         match a {
             0x1000_0000..0x1000_2000 => {
                 hw.ee_timers[((a >> 11) & 3) as usize].write(a & 0x30, v);
+            }
+            0x1000_7010..0x1000_7020 => {
+                if let Some(q) = hw.ipu.write_fifo_word((a >> 2) & 3, v) {
+                    hw.ipu.feed(&q);
+                    self.ipu_pump();
+                }
+            }
+            0x1000_2000 => {
+                hw.ipu.command(v);
+                self.ipu_pump();
+            }
+            0x1000_2010 => {
+                hw.ipu.write_ctrl(v);
+                self.ipu_pump();
             }
             0x1000_F000 => hw.intc_stat &= !v,
             0x1000_F010 => hw.intc_mask ^= v,
