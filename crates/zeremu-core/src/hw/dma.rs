@@ -348,6 +348,15 @@ impl Sif {
     }
 }
 
+/// Endereço de MADR/TADR como o EE o lê: o bit 31 seleciona a scratchpad.
+fn dma_addr(a: u32) -> u32 {
+    if a & 0x8000_0000 != 0 {
+        0x7000_0000 | (a & 0x3FF0)
+    } else {
+        a
+    }
+}
+
 /// Uma tag de DMA do EE.
 #[derive(Clone, Copy)]
 struct Tag {
@@ -449,7 +458,7 @@ impl Bus {
         for _ in 0..MAX_TAGS {
             let c = self.hw.dmac.chans[ch];
             for i in 0..c.qwc {
-                let q = self.read128(c.madr.wrapping_add(i * 16));
+                let q = self.read128(dma_addr(c.madr.wrapping_add(i * 16)));
                 out.extend((0..4).map(|w| (q >> (32 * w)) as u32));
             }
             {
@@ -460,7 +469,7 @@ impl Bus {
             if end {
                 break;
             }
-            let raw = self.read128(c.tadr);
+            let raw = self.read128(dma_addr(c.tadr));
             let tag = Tag::parse(raw as u64);
             if tte && chcr & CHCR_TTE != 0 {
                 out.push((raw >> 64) as u32);
@@ -521,7 +530,7 @@ impl Bus {
 
     fn push_qwords_sif1(&mut self, madr: u32, qwc: u32) {
         for i in 0..qwc {
-            let q = self.read128(madr.wrapping_add(i * 16));
+            let q = self.read128(dma_addr(madr.wrapping_add(i * 16)));
             for w in 0..4 {
                 self.hw.sif.fifo1.push_back((q >> (32 * w)) as u32);
             }
@@ -544,7 +553,7 @@ impl Bus {
             if end {
                 break;
             }
-            let raw = self.read128(c.tadr);
+            let raw = self.read128(dma_addr(c.tadr));
             let tag = Tag::parse(raw as u64);
             if chcr & CHCR_TTE != 0 {
                 self.hw.sif.fifo1.push_back((raw >> 64) as u32);
@@ -618,7 +627,7 @@ impl Bus {
                 for w in 0..4 {
                     q |= u128::from(self.hw.sif.fifo0.pop_front().unwrap_or(0)) << (32 * w);
                 }
-                self.write128(c.madr, q);
+                self.write128(dma_addr(c.madr), q);
                 let c = &mut self.hw.dmac.chans[EE_SIF0];
                 c.madr = c.madr.wrapping_add(16);
                 c.qwc -= 1;
