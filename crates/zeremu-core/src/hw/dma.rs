@@ -30,7 +30,7 @@ pub(crate) const IOP_CDVD: usize = 3;
 const IOP_SIF0: usize = 9;
 const IOP_SIF1: usize = 10;
 const IOP_SIO2_IN: usize = 11;
-const IOP_SIO2_OUT: usize = 12;
+pub(crate) const IOP_SIO2_OUT: usize = 12;
 
 const CHCR_STR: u32 = 1 << 8;
 const CHCR_TIE: u32 = 1 << 7;
@@ -677,6 +677,12 @@ impl Bus {
             IOP_SIO2_IN | IOP_SIO2_OUT => {
                 let c = self.hw.iop_dma.chans[ch];
                 let words = (c.bcr & 0xFFFF) * (c.bcr >> 16).max(1);
+                if ch == IOP_SIO2_OUT && !self.hw.sio2.has_output() {
+                    // O `sio2man` liga o DMA 12 antes de disparar a transferência: fica
+                    // esperando as respostas.
+                    self.hw.sio2.out_dma_waiting = true;
+                    return;
+                }
                 for i in 0..words {
                     let a = c.madr + 4 * i;
                     if ch == IOP_SIO2_IN {

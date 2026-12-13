@@ -1,12 +1,14 @@
 //! SIO2: interface serial do IOP com as portas de controle e de memory card.
 //!
-//! Por enquanto nenhuma porta tem dispositivo: toda transferência termina na hora com
-//! "dispositivo ausente".
+//! As portas 0 e 1 podem ter um DualShock 2 ([`super::pad`]); memory cards ainda não existem e
+//! respondem "dispositivo ausente".
 
 use std::collections::VecDeque;
 
 /// `RECV1` depois de falar com uma porta vazia.
 const RECV1_NO_DEVICE: u32 = 0x1D100;
+/// `RECV1` depois de falar com um dispositivo presente.
+const RECV1_CONNECTED: u32 = 0x1100;
 
 #[derive(Debug, Default)]
 pub(crate) struct Sio2 {
@@ -20,6 +22,10 @@ pub(crate) struct Sio2 {
     istat: u32,
     fifo_in: VecDeque<u8>,
     fifo_out: VecDeque<u8>,
+    /// O DMA 12 (respostas) foi disparado antes da transferência e espera por ela.
+    pub out_dma_waiting: bool,
+    /// Controles nas portas 0 e 1 (`None` = porta vazia).
+    pub pads: [Option<super::pad::Pad>; 2],
 }
 
 impl Sio2 {
@@ -60,7 +66,9 @@ impl Sio2 {
             0x1F80_8260 => self.fifo_in.push_back(v as u8),
             0x1F80_8268 => {
                 self.ctrl = v & !1;
-                if v & 0xC != 0 {
+                // Bits 2-3 sem o bit de início zeram as filas (o `sio2man` escreve 0x3BC antes
+                // de montar cada pacote e 0x3BD para disparar).
+                if v & 1 == 0 && v & 0xC != 0 {
                     self.fifo_in.clear();
                     self.fifo_out.clear();
                 }
@@ -78,18 +86,37 @@ impl Sio2 {
 
     /// Executa a fila de comandos de `SEND3`.
     fn transfer(&mut self) {
+        self.recv1 = RECV1_NO_DEVICE;
         for &cmd in self.send3.iter().take_while(|&&c| c != 0) {
             let send = ((cmd >> 8) & 0x1FF) as usize;
             let recv = ((cmd >> 18) & 0x1FF) as usize;
-            for _ in 0..send {
-                self.fifo_in.pop_front();
-            }
-            self.fifo_out.extend(std::iter::repeat_n(0xFF, recv));
+            let n = send.min(self.fifo_in.len());
+            let packet: Vec<u8> = self.fifo_in.drain(..n).collect();
+            let pad = self
+                .pads
+                .get_mut((cmd & 3) as usize)
+                .and_then(Option::as_mut);
+            let reply = match pad {
+                Some(pad) if packet.first() == Some(&0x01) => {
+                    self.recv1 = RECV1_CONNECTED;
+                    pad.transfer(&packet)
+                }
+                _ => {
+                    self.recv1 = RECV1_NO_DEVICE;
+                    Vec::new()
+                }
+            };
+            self.fifo_out
+                .extend(reply.into_iter().chain(std::iter::repeat(0xFF)).take(recv));
         }
-        self.recv1 = RECV1_NO_DEVICE;
         self.recv2 = 0xF;
         self.recv3 = 0;
         self.istat |= 1;
+    }
+
+    /// Há respostas esperando o DMA 12.
+    pub fn has_output(&self) -> bool {
+        !self.fifo_out.is_empty()
     }
 
     /// Bytes de resposta para o DMA 12.
@@ -118,5 +145,19 @@ mod tests {
         assert_eq!(s.read(0x1F80_826C), Some(RECV1_NO_DEVICE));
         assert_eq!(s.read(0x1F80_8264), Some(0xFF));
         assert_eq!(s.read(0x1F80_8268), Some(0xB0));
+    }
+
+    #[test]
+    fn pad_on_port_zero_answers_poll() {
+        let mut s = Sio2::default();
+        s.pads[0] = Some(super::super::pad::Pad::default());
+        s.write(0x1F80_8200, (5 << 18) | (5 << 8) | 0x40);
+        for b in [0x01, 0x42, 0, 0, 0] {
+            s.write(0x1F80_8260, b);
+        }
+        s.write(0x1F80_8268, 1);
+        assert_eq!(s.read(0x1F80_826C), Some(RECV1_CONNECTED));
+        let out: Vec<_> = (0..5).filter_map(|_| s.read(0x1F80_8264)).collect();
+        assert_eq!(out, vec![0xFF, 0x41, 0x5A, 0xFF, 0xFF]);
     }
 }

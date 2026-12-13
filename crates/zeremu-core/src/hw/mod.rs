@@ -2,6 +2,7 @@
 
 pub mod cdvd;
 mod dma;
+pub mod pad;
 mod sio2;
 mod timers;
 pub(crate) mod vif;
@@ -315,6 +316,9 @@ impl Bus {
         if let Some(done) = hw.sio2.write(p, v) {
             if done {
                 hw.i_stat |= 1 << IOP_SIO2;
+                if std::mem::take(&mut hw.sio2.out_dma_waiting) {
+                    self.iop_dma_start(dma::IOP_SIO2_OUT);
+                }
             }
             return;
         }

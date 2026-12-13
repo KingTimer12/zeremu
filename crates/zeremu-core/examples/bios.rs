@@ -3,6 +3,27 @@
 use std::sync::atomic::AtomicBool;
 use zeremu_core::Machine;
 
+/// Salva um quadro como PPM binário (simples de abrir em qualquer visualizador).
+fn save_ppm(f: &zeremu_core::Frame, path: &str) -> std::io::Result<()> {
+    let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
+    for px in f.rgba.as_chunks::<4>().0 {
+        out.extend_from_slice(&px[..3]);
+    }
+    std::fs::write(path, out)
+}
+
+/// Lista `milhão:valor` em hexadecimal, separada por vírgulas (`ZEREMU_PAD`, `ZEREMU_SNAP`).
+fn schedule(var: &str) -> Vec<(u64, u32)> {
+    std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|p| {
+            let (at, v) = p.split_once(':').unwrap_or((p, "0"));
+            Some((at.parse().ok()?, u32::from_str_radix(v, 16).ok()?))
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("uso: bios <bios.bin> [milhões] [nvm]")?;
@@ -36,9 +57,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
     let mut total = 0;
+    // `ZEREMU_PAD=2800:40,2810:0`: botões (bits do protocolo) a partir do milhão indicado.
+    let pad = schedule("ZEREMU_PAD");
+    // `ZEREMU_SNAP=2800,2900`: salva o último quadro em `snap-<milhão>.ppm`.
+    let snaps = schedule("ZEREMU_SNAP");
     while total < millions {
+        if let Some(&(_, b)) = pad.iter().find(|(at, _)| *at == total) {
+            m.set_pad(
+                0,
+                Some(zeremu_core::PadInput {
+                    buttons: b as u16,
+                    ..Default::default()
+                }),
+            );
+        }
         let r = m.run(1_000_000, &cancel);
         total += 1;
+        if snaps.iter().any(|(at, _)| *at == total)
+            && let Some(f) = &last
+        {
+            save_ppm(f, &format!("snap-{total}.ppm"))?;
+        }
         if let Some(f) = m.take_frame() {
             if f.rgba
                 .as_chunks::<4>()
@@ -129,12 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|v| u32::from_str_radix(&v, 16).ok());
         match fb.map(|p| m.read_fb(p, 10, 640, 256)).or(last) {
             Some(f) => {
-                // PPM binário: simples de abrir em qualquer visualizador.
-                let mut out = format!("P6\n{} {}\n255\n", f.width, f.height).into_bytes();
-                for px in f.rgba.as_chunks::<4>().0 {
-                    out.extend_from_slice(&px[..3]);
-                }
-                std::fs::write(&path, out)?;
+                save_ppm(&f, &path)?;
                 println!("quadro {}x{} salvo em {path}", f.width, f.height);
             }
             None => println!("GS sem saída de vídeo ligada"),
@@ -175,6 +209,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}{addr:08x}: {w:08x}", if iop { "i" } else { "" });
                 }
             }
+        }
+    }
+    if std::env::var_os("ZEREMU_IOPMODS").is_some() {
+        // Procura nomes de módulos conhecidos na RAM do IOP.
+        let ram: Vec<u8> = (0..0x20_0000u32 / 4)
+            .flat_map(|i| m.bus.iop_read32(i * 4).to_le_bytes())
+            .collect();
+        for name in [
+            "sio2man", "padman", "mcman", "SIO2MAN", "PADMAN", "MCMAN", "xpadman", "XPADMAN",
+        ] {
+            let hits: Vec<_> = ram
+                .windows(name.len())
+                .enumerate()
+                .filter(|(_, w)| *w == name.as_bytes())
+                .map(|(i, _)| format!("{i:x}"))
+                .take(6)
+                .collect();
+            println!("IOP {name}: {hits:?}");
         }
     }
     println!("E/S desconhecida ({} endereços):", m.bus.unknown_io.len());

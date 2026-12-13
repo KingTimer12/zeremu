@@ -9,6 +9,7 @@ use crate::ee::{Cpu, Trap};
 use crate::elf::Elf;
 use crate::hw::IOP_DIVIDER;
 use crate::hw::cdvd::{DiscImage, NVM_SIZE};
+use crate::hw::pad::PadInput;
 use crate::iop::{Iop, IopTrap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -93,6 +94,18 @@ impl Machine {
         self.iop = Iop::new();
         self.mode = BootMode::Bios;
         self.bus.hw.pal = pal;
+        self.bus.hw.sio2.pads[0].get_or_insert_default();
+    }
+
+    /// Atualiza o controle da porta `port` (0 ou 1); `None` desconecta.
+    pub fn set_pad(&mut self, port: usize, input: Option<PadInput>) {
+        let Some(slot) = self.bus.hw.sio2.pads.get_mut(port) else {
+            return;
+        };
+        match input {
+            Some(i) => slot.get_or_insert_default().input = i,
+            None => *slot = None,
+        }
     }
 
     /// Conteúdo da NVRAM (EEPROM do mecacon; configurações e região do console).
