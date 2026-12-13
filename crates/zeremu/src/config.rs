@@ -32,6 +32,12 @@ fn path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("zeremu").join("config.json"))
 }
 
+/// Imagem do memory card da entrada 1 (`<config>/zeremu/memcards/Mcd001.ps2`, formato do
+/// PCSX2).
+pub fn memcard_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("zeremu").join("memcards").join("Mcd001.ps2"))
+}
+
 impl Config {
     /// Carrega do disco; arquivo ausente ou inválido vira configuração padrão.
     pub fn load() -> Self {

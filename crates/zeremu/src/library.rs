@@ -268,7 +268,7 @@ fn details(v: &Zeremu, cx: &mut RenderCx<'_, Zeremu>) -> Element<Zeremu> {
         );
     }
     panel.child(
-        text("Núcleo experimental: com BIOS o jogo dá boot e aparece na página Tela, com o primeiro controle na porta 1; ainda é lento, não há áudio nem memory card. Detalhes no Registro.")
+        text("Núcleo experimental: com BIOS o jogo dá boot e aparece na página Tela, com o primeiro controle na porta 1; há um memory card na entrada 1; ainda é lento, não há áudio nem vídeos (FMV). Detalhes no Registro.")
             .text_size(11.0)
             .text_color(t.muted_foreground),
     )

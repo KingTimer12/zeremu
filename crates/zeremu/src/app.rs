@@ -199,7 +199,10 @@ impl Zeremu {
             *pad.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = emu::pad_input(&p.state);
         }
-        let fast = self.cfg.fast_boot;
+        let opts = emu::Options {
+            fast_boot: self.cfg.fast_boot,
+            memcard: crate::config::memcard_path(),
+        };
         let (g, c, con, scr, pd) = (
             game.clone(),
             cancel.clone(),
@@ -208,7 +211,7 @@ impl Zeremu {
             pad.clone(),
         );
         cx.spawn(
-            move || emu::run(&g, bios, &c, &con, &scr, &pd, fast),
+            move || emu::run(&g, bios, &c, &con, &scr, &pd, &opts),
             |v: &mut Zeremu, out: emu::Outcome, cx| {
                 v.drain_console();
                 v.drain_screen();

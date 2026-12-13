@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeremu_core::ee::{GPR_NAMES, Trap};
 use zeremu_core::elf::Elf;
-use zeremu_core::{BiosInfo, Frame, GameInfo, IsoFile, Machine, PadInput, StopReason};
+use zeremu_core::{
+    BiosInfo, Frame, GameInfo, IsoFile, MEMCARD_SIZE, Machine, Memcard, PadInput, StopReason,
+};
 use zeremu_input::PadState;
 
 /// Instruções do EE por fatia no modo BIOS (entre leituras do console, da tela e do
@@ -22,6 +24,18 @@ pub type Console = Arc<Mutex<Vec<String>>>;
 
 /// Último quadro do GS esperando a UI.
 pub type Screen = Arc<Mutex<Option<Frame>>>;
+
+/// Intervalo mínimo entre gravações do memory card no disco.
+const MEMCARD_FLUSH: Duration = Duration::from_secs(2);
+
+/// Opções de uma sessão.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Pula o menu da BIOS.
+    pub fast_boot: bool,
+    /// Imagem do memory card da entrada 1 (criada vazia se não existe); `None` = sem cartão.
+    pub memcard: Option<PathBuf>,
+}
 
 /// Estado do controle da porta 1 que a UI manda para o núcleo.
 pub type PadLink = Arc<Mutex<PadInput>>;
@@ -103,7 +117,7 @@ fn run_bios(
     game: &GameInfo,
     (info, rom, bios_path): (&BiosInfo, &[u8], &Path),
     links: &Links<'_>,
-    fast_boot: bool,
+    opts: &Options,
     mut detail: Vec<String>,
 ) -> Outcome {
     let Links {
@@ -126,7 +140,10 @@ fn run_bios(
         Ok(f) => m.insert_disc(Box::new(IsoFile(f))),
         Err(e) => detail.push(format!("disco não inserido: {e}")),
     }
-    if fast_boot {
+    if let Some(p) = &opts.memcard {
+        detail.push(insert_memcard(&mut m, p));
+    }
+    if opts.fast_boot {
         match game.read_boot_elf().map(|b| Elf::parse(&b)) {
             Ok(Ok(elf)) => detail.push(if m.fast_boot(elf) {
                 format!("boot rápido: {} no lugar do menu", game.cnf.boot_path)
@@ -141,6 +158,7 @@ fn run_bios(
     m.enable_video();
     let (mut ee, mut iop) = (LineSplitter::default(), LineSplitter::default());
     let mut executed = 0;
+    let mut flushed = Instant::now();
     let r = loop {
         if let Ok(p) = pad.lock() {
             m.set_pad(0, Some(*p));
@@ -161,10 +179,15 @@ fn run_bios(
         {
             *s = Some(f);
         }
+        if flushed.elapsed() >= MEMCARD_FLUSH {
+            flushed = Instant::now();
+            flush_memcard(&mut m, opts, &mut detail);
+        }
         if r.stop != StopReason::StepLimit {
             break r;
         }
     };
+    flush_memcard(&mut m, opts, &mut detail);
     let elapsed = started.elapsed();
     let mips = executed as f64 / elapsed.as_secs_f64().max(1e-6) / 1e6;
     detail.push(format!(
@@ -193,6 +216,50 @@ fn run_bios(
         summary,
         detail,
         ok,
+    }
+}
+
+/// Põe na entrada 1 o cartão gravado em `path`, ou um vazio se o arquivo não existe.
+fn insert_memcard(m: &mut Machine, path: &Path) -> String {
+    let (card, note) = match std::fs::read(path) {
+        Ok(d) => match Memcard::from_image(d) {
+            Some(c) => (c, format!("memory card {} na entrada 1", path.display())),
+            None => {
+                return format!(
+                    "memory card {} ignorado: não tem {MEMCARD_SIZE} bytes",
+                    path.display()
+                );
+            }
+        },
+        Err(_) => (
+            Memcard::blank(),
+            format!(
+                "memory card novo na entrada 1 (sem formatar); será gravado em {}",
+                path.display()
+            ),
+        ),
+    };
+    m.set_memcard(0, Some(card));
+    note
+}
+
+/// Grava o memory card no disco se ele mudou.
+fn flush_memcard(m: &mut Machine, opts: &Options, detail: &mut Vec<String>) {
+    let (Some(path), Some(card)) = (&opts.memcard, m.memcard_mut(0)) else {
+        return;
+    };
+    if !card.take_dirty() {
+        return;
+    }
+    let saved = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, card.image()));
+    if let Err(e) = saved {
+        detail.push(format!(
+            "falha ao gravar o memory card {}: {e}",
+            path.display()
+        ));
     }
 }
 
@@ -230,7 +297,7 @@ pub fn run(
     console: &Mutex<Vec<String>>,
     screen: &Mutex<Option<Frame>>,
     pad: &Mutex<PadInput>,
-    fast_boot: bool,
+    opts: &Options,
 ) -> Outcome {
     let started = Instant::now();
     let mut detail = Vec::new();
@@ -247,7 +314,7 @@ pub fn run(
                     screen,
                     pad,
                 };
-                return run_bios(game, (&info, &rom, p), &links, fast_boot, detail);
+                return run_bios(game, (&info, &rom, p), &links, opts, detail);
             }
             Err(e) => detail.push(format!("BIOS ignorada: {e}")),
         }
@@ -332,7 +399,11 @@ mod tests {
         let console = Mutex::new(Vec::new());
         let screen = Mutex::new(None);
         let pad = Mutex::new(PadInput::default());
-        let out = run(game, Some(bios), &cancel, &console, &screen, &pad, true);
+        let opts = Options {
+            fast_boot: true,
+            memcard: None,
+        };
+        let out = run(game, Some(bios), &cancel, &console, &screen, &pad, &opts);
         stopper.join().expect("thread");
         let lines = console.into_inner().expect("lock");
         for l in out.detail.iter().chain(&lines) {
