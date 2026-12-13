@@ -71,6 +71,10 @@ pub struct Machine {
     pub break_at_pc: Option<u32>,
     /// Próximo id devolvido por CreateSema/CreateThread/AddIntcHandler.
     next_id: u32,
+    /// Ponto de entrada do `OSDSYS` da BIOS carregada.
+    osdsys_entry: Option<u32>,
+    /// ELF do jogo que substitui o `OSDSYS` quando a BIOS for executá-lo (boot rápido).
+    fast_boot: Option<Elf>,
 }
 
 const SYS_SETUP_THREAD: u32 = 0x3C;
@@ -85,6 +89,28 @@ impl Machine {
     /// Copia a BIOS para a ROM.
     pub fn load_bios(&mut self, rom: &[u8]) {
         self.bus.load_bios(rom);
+        self.osdsys_entry = crate::bios::find_romdir_file(rom, b"OSDSYS")
+            .and_then(|d| Elf::parse(d).ok())
+            .map(|e| e.entry);
+    }
+
+    /// Boot rápido: a BIOS liga o console normalmente, mas quando ela for entrar no menu
+    /// (`OSDSYS`) o ELF do jogo é carregado no lugar, com kernel e IOP já prontos.
+    ///
+    /// Devolve `false` se a BIOS não tem `OSDSYS` (o jogo então nunca seria carregado).
+    pub fn fast_boot(&mut self, elf: Elf) -> bool {
+        self.fast_boot = Some(elf);
+        self.osdsys_entry.is_some()
+    }
+
+    /// Copia os segmentos do ELF para a RAM, zerando o que passa do arquivo (BSS).
+    fn load_segments(&mut self, elf: &Elf) {
+        for s in &elf.segments {
+            self.bus.write_bytes(s.vaddr, &s.data);
+            let rest = s.mem_size.saturating_sub(s.data.len() as u32);
+            self.bus
+                .fill_zero(s.vaddr.wrapping_add(s.data.len() as u32), rest);
+        }
     }
 
     /// Liga o console pela BIOS (já carregada com [`Machine::load_bios`]): EE e IOP partem do
@@ -162,7 +188,12 @@ impl Machine {
             self.iop.cop0[12],
             self.iop.cop0[13],
             self.iop.cop0[14],
-        )
+        ) + &hw
+            .iop_timers
+            .iter()
+            .enumerate()
+            .map(|(n, t)| format!(" T{n} {:x}/{:x} m{:x}", t.count, t.target, t.mode))
+            .collect::<String>()
     }
 
     /// Eventos recentes de DMA/SIF (depuração).
@@ -266,12 +297,7 @@ impl Machine {
 
     /// Carrega o ELF e aponta o PC para o ponto de entrada (boot rápido, sem BIOS).
     pub fn boot_elf(&mut self, elf: &Elf) {
-        for s in &elf.segments {
-            self.bus.write_bytes(s.vaddr, &s.data);
-            let rest = s.mem_size.saturating_sub(s.data.len() as u32);
-            self.bus
-                .fill_zero(s.vaddr.wrapping_add(s.data.len() as u32), rest);
-        }
+        self.load_segments(elf);
         self.cpu = Cpu::new(elf.entry);
         self.cpu.set(29, (RAM_SIZE as u64) - 0x10);
         self.mode = BootMode::Elf;
@@ -326,6 +352,11 @@ impl Machine {
                 for _ in 0..IOP_DIVIDER {
                     let hw = &self.bus.hw;
                     self.cpu.poll_interrupts(hw.ee_int0(), hw.ee_int1());
+                    if self.fast_boot.is_some() && self.osdsys_entry == Some(self.cpu.pc) {
+                        let elf = self.fast_boot.take().expect("checado acima");
+                        self.load_segments(&elf);
+                        self.cpu.jump_to(elf.entry);
+                    }
                     if self.break_at_pc == Some(self.cpu.pc)
                         || std::mem::take(&mut self.bus.hw.watch_hit)
                     {

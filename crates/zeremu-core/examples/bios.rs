@@ -35,7 +35,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         m.load_nvm(&std::fs::read(nvm)?);
     }
     if let Some(iso) = args.next() {
-        m.insert_disc(Box::new(zeremu_core::IsoFile(std::fs::File::open(iso)?)));
+        m.insert_disc(Box::new(zeremu_core::IsoFile(std::fs::File::open(&iso)?)));
+        // `ZEREMU_FASTBOOT=1`: pula o menu e carrega o ELF do disco no lugar do OSDSYS.
+        if std::env::var_os("ZEREMU_FASTBOOT").is_some() {
+            let game = zeremu_core::GameInfo::probe(std::path::Path::new(&iso))?;
+            let elf = zeremu_core::elf::Elf::parse(&game.read_boot_elf()?)?;
+            println!(
+                "boot rápido: {} entrada {:#x}",
+                game.cnf.boot_path, elf.entry
+            );
+            m.fast_boot(elf);
+        }
     }
     let info = zeremu_core::BiosInfo::identify(&rom)?;
     println!("BIOS {} ({}) {}", info.version, info.region, info.date);
@@ -228,6 +238,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             println!("IOP {name}: {hits:?}");
         }
+        // Caminhos de módulos (.IRX) citados na RAM do EE.
+        let ee: Vec<u8> = (0..0x200_0000u32 / 4)
+            .flat_map(|i| m.bus.read32(i * 4).to_le_bytes())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, _) in ee
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| w.eq_ignore_ascii_case(b".IRX"))
+        {
+            let start = ee[..i]
+                .iter()
+                .rposition(|&b| !(0x20..0x7F).contains(&b))
+                .map_or(0, |p| p + 1);
+            seen.insert(String::from_utf8_lossy(&ee[start..i + 4]).into_owned());
+        }
+        println!("EE IRX: {seen:?}");
     }
     println!("E/S desconhecida ({} endereços):", m.bus.unknown_io.len());
     for (a, n) in m

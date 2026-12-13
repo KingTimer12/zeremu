@@ -74,7 +74,7 @@ pub(crate) struct Hw {
     pub i_mask: u32,
     pub i_ctrl: u32,
     pub iop_dma: dma::IopDma,
-    iop_timers: [IopTimer; 6],
+    pub(crate) iop_timers: [IopTimer; 6],
     pub cdvd: cdvd::Cdvd,
     pub sio2: sio2::Sio2,
     pub iop_tty: Tty,

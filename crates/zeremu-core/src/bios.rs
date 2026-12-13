@@ -42,7 +42,7 @@ impl BiosInfo {
 }
 
 /// Procura um arquivo no ROMDIR (tabela de 16 bytes por entrada que começa em `RESET`).
-fn find_romdir_file<'a>(rom: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn find_romdir_file<'a>(rom: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let start = rom.windows(6).position(|w| w == b"RESET\0")?;
     let mut data_off = 0usize;
     for entry in rom[start..].as_chunks::<16>().0 {
