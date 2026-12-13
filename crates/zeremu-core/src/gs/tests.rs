@@ -136,3 +136,26 @@ fn alpha_blend_mixes_with_destination() {
     gs.write_reg(XYZ2, xyz(1, 1));
     assert_eq!(gs.read_pixel(PSMCT32, 0, 1, 0, 0) & 0xFF, 100);
 }
+
+#[test]
+fn bilinear_filter_blends_neighbour_texels() {
+    let mut gs = setup(PSMCT32);
+    // Textura CT32 2x2 em bp 0x300: coluna 0 preta, coluna 1 branca (alfa 0x80).
+    for y in 0..2 {
+        gs.write_pixel(PSMCT32, 0x300, 1, 0, y, 0x8000_0000, 0);
+        gs.write_pixel(PSMCT32, 0x300, 1, 1, y, 0x80FF_FFFF, 0);
+    }
+    let tex0 = 0x300u64 | (1 << 14) | (1 << 26) | (1 << 30) | (1 << 34) | (1 << 35);
+    gs.write_reg(TEX0_1, tex0);
+    gs.write_reg(TEX1_1, 1 << 5);
+    gs.write_reg(CLAMP_1, 1 | (1 << 2));
+    gs.write_reg(PRIM, 6 | (1 << 4) | (1 << 8));
+    gs.write_reg(RGBAQ, rgba(0x80, 0x80, 0x80, 0x80));
+    // Um pixel amostrado no meio dos dois texels (u = 1.0).
+    gs.write_reg(UV, 16 | (8 << 16));
+    gs.write_reg(XYZ2, xyz(0, 0));
+    gs.write_reg(UV, 16 | (8 << 16));
+    gs.write_reg(XYZ2, xyz(1, 1));
+    let r = gs.read_pixel(PSMCT32, 0, 1, 0, 0) & 0xFF;
+    assert!((120..=135).contains(&r), "{r}");
+}

@@ -3,8 +3,8 @@
 
 use super::swizzle::*;
 use super::{
-    ALPHA_1, CLAMP_1, COLCLAMP, FBA_1, FOGCOL, FRAME_1, Gs, PABE, SCISSOR_1, TEST_1, TEX0_1, TEXA,
-    Vertex, ZBUF_1, bits, expand16,
+    ALPHA_1, CLAMP_1, COLCLAMP, FBA_1, FOGCOL, FRAME_1, Gs, PABE, SCISSOR_1, TEST_1, TEX0_1,
+    TEX1_1, TEXA, Vertex, ZBUF_1, bits, expand16,
 };
 
 /// Estado do pipeline de pixels para uma primitiva.
@@ -28,6 +28,8 @@ struct Ctx {
     fge: bool,
     fst: bool,
     tex0: u64,
+    /// Filtro bilinear (TEX1.MMAG/MMIN lineares).
+    linear: bool,
     clamp: u64,
     texa: u64,
     fogcol: u64,
@@ -110,6 +112,11 @@ impl Gs {
             fge: at >> 5 & 1 != 0,
             fst: at >> 8 & 1 != 0,
             tex0: self.regs[TEX0_1 + c],
+            linear: {
+                let t1 = self.regs[TEX1_1 + c];
+                // MMAG (bit 5) ou MMIN (bits 6-8) linear, sem mipmap.
+                t1 >> 5 & 1 != 0 || matches!(bits(t1, 6, 3), 1 | 3 | 5)
+            },
             clamp: self.regs[CLAMP_1 + c],
             texa: self.regs[TEXA],
             fogcol: self.regs[FOGCOL],
@@ -319,7 +326,33 @@ impl Gs {
                 let q = if f.q == 0.0 { 1.0 } else { f.q };
                 (f.s / q * tw, f.t / q * th)
             };
-            let t = self.texel(c, tu.floor() as i32, tv.floor() as i32);
+            let t = if c.linear {
+                let (fu, fv) = (tu - 0.5, tv - 0.5);
+                let (u0, v0) = (fu.floor() as i32, fv.floor() as i32);
+                let (au, av) = (fu - fu.floor(), fv - fv.floor());
+                let px = [
+                    self.texel(c, u0, v0),
+                    self.texel(c, u0 + 1, v0),
+                    self.texel(c, u0, v0 + 1),
+                    self.texel(c, u0 + 1, v0 + 1),
+                ];
+                let w = [
+                    (1.0 - au) * (1.0 - av),
+                    au * (1.0 - av),
+                    (1.0 - au) * av,
+                    au * av,
+                ];
+                (0..4).fold(0u32, |acc, ch| {
+                    let v: f32 = px
+                        .iter()
+                        .zip(w)
+                        .map(|(p, w)| ((p >> (ch * 8)) & 0xFF) as f32 * w)
+                        .sum();
+                    acc | ((v.round() as u32).min(255) << (ch * 8))
+                })
+            } else {
+                self.texel(c, tu.floor() as i32, tv.floor() as i32)
+            };
             let tc = [t & 0xFF, (t >> 8) & 0xFF, (t >> 16) & 0xFF, t >> 24].map(|v| v as i32);
             let tcc = c.tex0 >> 34 & 1 != 0;
             let tfx = bits(c.tex0, 35, 2);
