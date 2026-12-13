@@ -114,6 +114,69 @@ impl Vu {
         }
     }
 
+    // ---------- acesso pelo EE (modo macro do VU0) ----------
+
+    /// Registrador VF como 128 bits (x nos bits baixos).
+    pub fn vf_bits(&self, r: usize) -> u128 {
+        self.vf[r & 31]
+            .iter()
+            .rev()
+            .fold(0u128, |acc, x| (acc << 32) | u128::from(x.to_bits()))
+    }
+
+    pub fn set_vf_bits(&mut self, r: usize, v: u128) {
+        let v = std::array::from_fn(|k| f32::from_bits((v >> (32 * k)) as u32));
+        self.set_vf(r & 31, 0xF, v);
+    }
+
+    /// Registrador inteiro ou de controle (`cfc2`): 0-15 inteiros, 16+ controle.
+    pub fn ctrl_read(&self, r: usize) -> u32 {
+        match r {
+            0..=15 => u32::from(self.vi[r]),
+            16 => self.status,
+            17 => self.mac,
+            18 => self.clip,
+            20 => self.r,
+            21 => self.i.to_bits(),
+            22 => self.q.to_bits(),
+            23 => self.p.to_bits(),
+            26 => self.pc / 8,
+            _ => 0,
+        }
+    }
+
+    /// Escreve um registrador inteiro ou de controle (`ctc2`).
+    pub fn ctrl_write(&mut self, r: usize, v: u32) {
+        match r {
+            0..=15 => self.set_vi(r, v as u16),
+            16 => self.status = (self.status & 0x3F) | (v & 0xFC0),
+            18 => self.clip = v & 0xFF_FFFF,
+            20 => self.r = (v & 0x7F_FFFF) | 0x3F80_0000,
+            21 => self.i = f32::from_bits(v),
+            22 => self.q = f32::from_bits(v),
+            _ => {}
+        }
+    }
+
+    /// Executa uma instrução macro do VU0 (os 25 bits baixos de um COP2 com CO=1).
+    /// Devolve o endereço de um VCALLMS/VCALLMSR.
+    pub fn macro_op(&mut self, ins: u32, io: &mut VuIo) -> Option<u32> {
+        let funct = ins & 0x3F;
+        let ext = (funct & 3) | (((ins >> 6) & 0x1F) << 2);
+        match funct {
+            0x30..=0x35 => self.lower_op(ins, io),
+            0x38 => return Some(((ins >> 6) & 0x7FFF) * 8),
+            0x39 => return Some(u32::from(self.vi[15]) * 8),
+            0x3C..=0x3F if ext >= 0x30 => self.lower_op(ins, io),
+            _ => {
+                if let Some((r, dest, v, kind)) = self.upper(ins) {
+                    self.commit(r, dest, v, kind);
+                }
+            }
+        }
+        None
+    }
+
     // ---------- memória de dados ----------
 
     fn qaddr(&self, a: u32) -> usize {

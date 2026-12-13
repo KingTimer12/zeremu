@@ -6,6 +6,8 @@
 use crate::bus::Bus;
 
 /// Deslocamentos dentro da área do VU no barramento.
+const VU0_DATA: usize = 0x4000;
+const VU0_SIZE: usize = 0x1000;
 pub(crate) const VU1_CODE: usize = 0x8000;
 pub(crate) const VU1_DATA: usize = 0xC000;
 const VU1_CODE_SIZE: usize = 0x4000;
@@ -269,6 +271,32 @@ impl Bus {
                 }
             }
         }
+    }
+
+    /// Executa uma instrução macro do VU0 com acesso à memória de dados dele.
+    pub(crate) fn vu0_macro(&mut self, vu0: &mut crate::vu::Vu, ins: u32) -> Option<u32> {
+        let (code, data) = self.vu[..VU0_DATA + VU0_SIZE].split_at_mut(VU0_DATA);
+        let mut io = crate::vu::VuIo {
+            code: &code[..VU0_SIZE],
+            data,
+            gs: None,
+            top: 0,
+            itop: 0,
+        };
+        vu0.macro_op(ins, &mut io)
+    }
+
+    /// Roda um microprograma do VU0 (VCALLMS) até o bit E.
+    pub(crate) fn vu0_run(&mut self, vu0: &mut crate::vu::Vu, addr: u32) {
+        let (code, data) = self.vu[..VU0_DATA + VU0_SIZE].split_at_mut(VU0_DATA);
+        let mut io = crate::vu::VuIo {
+            code: &code[..VU0_SIZE],
+            data,
+            gs: None,
+            top: 0,
+            itop: 0,
+        };
+        vu0.run(Some(addr), &mut io);
     }
 
     /// Dispara o microprograma do VU1 (`None` = continua de onde parou).

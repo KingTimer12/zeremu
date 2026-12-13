@@ -108,3 +108,30 @@ fn xgkick_sends_packet_to_gs() {
     assert_eq!(vu.kicks, 1);
     assert_ne!(gs.csr & 2, 0);
 }
+
+#[test]
+fn macro_add_and_ctc2_cfc2_round_trip() {
+    let mut vu = Vu::new(0x1000, 0x1000);
+    vu.set_vf_bits(
+        1,
+        u128::from(2.0f32.to_bits()) | (u128::from(3.0f32.to_bits()) << 96),
+    );
+    vu.set_vf_bits(2, u128::from(5.0f32.to_bits()));
+    let code = vec![0u8; 0x1000];
+    let mut data = vec![0u8; 0x1000];
+    let mut io = VuIo {
+        code: &code,
+        data: &mut data,
+        gs: None,
+        top: 0,
+        itop: 0,
+    };
+    // VADD.xw vf3, vf1, vf2
+    let vadd = (0x9 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x28;
+    assert_eq!(vu.macro_op(vadd, &mut io), None);
+    assert_eq!(vu.vf[3], [7.0, 0.0, 0.0, 3.0]);
+    vu.ctrl_write(5, 0x1234);
+    assert_eq!(vu.ctrl_read(5), 0x1234);
+    // VCALLMS 0x10
+    assert_eq!(vu.macro_op((0x10 << 6) | 0x38, &mut io), Some(0x80));
+}

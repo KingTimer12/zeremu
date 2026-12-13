@@ -55,9 +55,8 @@ pub struct Cpu {
     pub lo1: u64,
     /// Registrador SA (deslocamento de `qfsrv`).
     pub sa: u32,
-    /// Registradores do VU0 acessados por `qmfc2`/`qmtc2`/`cfc2`/`ctc2`.
-    pub vf: [u128; 32],
-    pub vi: [u32; 32],
+    /// O VU0, usado pelo EE em modo macro (COP2).
+    pub vu0: crate::vu::Vu,
     /// A próxima instrução está no slot de atraso de um desvio.
     pub in_slot: bool,
     cur_pc: u32,
@@ -68,7 +67,7 @@ pub struct Cpu {
     pub acc: u32,
     /// Instruções executadas.
     pub cycles: u64,
-    /// Instruções macro do VU0 ignoradas (o VU0 ainda não é emulado).
+    /// Instruções macro do VU0 executadas.
     pub vu0_macro_skipped: u64,
     /// Últimos PCs executados (para depuração).
     pub history: [u32; 64],
@@ -150,12 +149,7 @@ impl Cpu {
             hi1: 0,
             lo1: 0,
             sa: 0,
-            vf: {
-                let mut vf = [0u128; 32];
-                vf[0] = u128::from(1.0f32.to_bits()) << 96;
-                vf
-            },
-            vi: [0; 32],
+            vu0: crate::vu::Vu::new(0x1000, 0x1000),
             in_slot: false,
             cur_pc: entry,
             cur_slot: false,
@@ -325,14 +319,12 @@ impl Cpu {
             0x0E => self.set(rt, self.r(rs) ^ u64::from(op.imm())),
             0x0F => self.set(rt, sext32(op.imm() << 16)),
             0x10 => return self.cop0_op(op, pc, bus),
-            0x12 => return self.cop2_op(op, pc),
+            0x12 => return self.cop2_op(op, pc, bus),
             0x36 => {
                 let v = bus.read128(ea & !15);
-                if rt != 0 {
-                    self.vf[rt] = v;
-                }
+                self.vu0.set_vf_bits(rt, v);
             }
-            0x3E => bus.write128(ea & !15, self.vf[rt]),
+            0x3E => bus.write128(ea & !15, self.vu0.vf_bits(rt)),
             0x11 => return self.cop1_op(op, pc),
             0x14 => self.branch_likely(self.r(rs) == self.r(rt), op),
             0x15 => self.branch_likely(self.r(rs) != self.r(rt), op),
@@ -594,28 +586,24 @@ impl Cpu {
         Ok(())
     }
 
-    /// Movimentos entre o EE e o VU0 (modo macro do VU0 ainda não existe).
-    fn cop2_op(&mut self, op: Op, pc: u32) -> Result<(), Trap> {
+    /// COP2: movimentos entre o EE e o VU0 e as instruções macro do VU0.
+    fn cop2_op(&mut self, op: Op, pc: u32, bus: &mut Bus) -> Result<(), Trap> {
         let (rt, rd) = (op.rt(), op.rd());
         match op.rs() {
             0x01 => {
                 if rt != 0 {
-                    self.gpr[rt] = self.vf[rd];
+                    self.gpr[rt] = self.vu0.vf_bits(rd);
                 }
             }
-            0x02 => self.set(rt, sext32(self.vi[rd])),
-            0x05 => {
-                if rd != 0 {
-                    self.vf[rd] = self.gpr[rt];
-                }
-            }
+            0x02 => self.set(rt, sext32(self.vu0.ctrl_read(rd))),
+            0x05 => self.vu0.set_vf_bits(rd, self.gpr[rt]),
             0x06 => {
-                if rd != 0 {
-                    self.vi[rd] = if rd < 16 {
-                        self.r32(rt) & 0xFFFF
-                    } else {
-                        self.r32(rt)
-                    };
+                let v = self.r32(rt);
+                if rd == 31 {
+                    // CMSAR1: dispara o microprograma do VU1.
+                    bus.vu1_start(Some((v & 0xFFFF) * 8));
+                } else {
+                    self.vu0.ctrl_write(rd, v);
                 }
             }
             // bc2f/bc2t: o VU0 nunca está rodando um micro programa
@@ -626,8 +614,12 @@ impl Cpu {
                 3 => self.branch_likely(false, op),
                 _ => return Self::unimpl(pc, op),
             },
-            // Instruções macro do VU0: ainda sem VU, viram no-op contado.
-            0x10..=0x1F => self.vu0_macro_skipped += 1,
+            0x10..=0x1F => {
+                self.vu0_macro_skipped += 1;
+                if let Some(addr) = bus.vu0_macro(&mut self.vu0, op.0 & 0x01FF_FFFF) {
+                    bus.vu0_run(&mut self.vu0, addr);
+                }
+            }
             _ => return Self::unimpl(pc, op),
         }
         Ok(())
