@@ -362,6 +362,9 @@ impl Bus {
             if hw.cdvd.pending == 0 {
                 hw.cdvd.n_complete();
                 hw.i_stat |= 1 << IOP_CDVD;
+                if std::mem::take(&mut hw.cdvd.dma_waiting) {
+                    self.cdvd_dma();
+                }
             }
         }
         self.vblank_tick(ee_cycles);

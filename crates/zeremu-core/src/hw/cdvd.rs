@@ -61,6 +61,8 @@ pub(crate) struct Cdvd {
     lsn: u32,
     /// Erros de leitura do disco.
     pub read_errors: u64,
+    /// O DMA 3 foi ligado antes de os setores estarem prontos e espera o comando terminar.
+    pub(crate) dma_waiting: bool,
 }
 
 impl Default for Cdvd {
@@ -80,6 +82,7 @@ impl Default for Cdvd {
             pending: 0,
             lsn: 0,
             read_errors: 0,
+            dma_waiting: false,
         }
     }
 }
@@ -169,8 +172,10 @@ impl Cdvd {
                         self.read_errors += 1;
                         buf.fill(0);
                     }
-                    for w in buf.as_chunks::<4>().0 {
-                        self.read_buf.push_back(u32::from_le_bytes(*w));
+                    if cmd == 0x08 {
+                        self.push_dvd_sector(lsn + s, &buf);
+                    } else {
+                        self.push_words(&buf);
                     }
                 }
                 self.status = 0x0A;
@@ -182,6 +187,24 @@ impl Cdvd {
         }
         self.n_params.clear();
         self.pending = 4_000;
+    }
+
+    fn push_words(&mut self, bytes: &[u8]) {
+        for w in bytes.as_chunks::<4>().0 {
+            self.read_buf.push_back(u32::from_le_bytes(*w));
+        }
+    }
+
+    /// Setor de DVD como o `ReadDvd` entrega: 2064 bytes, com ID do setor (camada 0, número
+    /// físico = LSN + 0x30000), IED e CPR_MAI na frente e EDC zerado no fim.
+    fn push_dvd_sector(&mut self, lsn: u32, data: &[u8; SECTOR]) {
+        let psn = lsn + 0x30000;
+        let mut head = [0u8; 12];
+        head[0] = 0x20;
+        head[1..4].copy_from_slice(&psn.to_be_bytes()[1..]);
+        self.push_words(&head);
+        self.push_words(data);
+        self.push_words(&[0; 4]);
     }
 
     /// O comando N terminou: avisa por interrupção.
@@ -339,6 +362,12 @@ impl Bus {
         let block = c.bcr & 0xFFFF;
         let blocks = (c.bcr >> 16).max(1);
         let words = block * blocks;
+        if self.hw.cdvd.pending > 0 || self.hw.cdvd.read_buf.is_empty() {
+            // O `cdvdman` liga o DMA antes de mandar o comando de leitura: os dados chegam
+            // quando o comando terminar.
+            self.hw.cdvd.dma_waiting = true;
+            return;
+        }
         let mut madr = c.madr;
         for _ in 0..words {
             let w = self.hw.cdvd.read_buf.pop_front().unwrap_or(0);
@@ -364,6 +393,35 @@ mod tests {
             out.push(c.read(0x1F40_2018).unwrap_or(0));
         }
         out
+    }
+
+    /// Disco em memória: cada setor tem o próprio número no primeiro byte.
+    #[derive(Debug)]
+    struct Numbered;
+
+    impl DiscImage for Numbered {
+        fn read_sector(&mut self, lsn: u32, buf: &mut [u8; SECTOR]) -> std::io::Result<()> {
+            buf.fill(0);
+            buf[0] = lsn as u8;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_dvd_returns_2064_byte_sectors_with_id() {
+        let mut c = Cdvd {
+            disc: Some(Box::new(Numbered)),
+            ..Cdvd::default()
+        };
+        for p in [0x20, 0, 0, 0, 2, 0, 0, 0] {
+            c.write(0x1F40_2005, p);
+        }
+        c.write(0x1F40_2004, 0x08);
+        assert_eq!(c.read_buf.len(), 2 * 2064 / 4);
+        // ID: 0x20, PSN = 0x30020 em big-endian; dados começam no byte 12.
+        assert_eq!(c.read_buf[0], u32::from_le_bytes([0x20, 0x03, 0x00, 0x20]));
+        assert_eq!(c.read_buf[3] & 0xFF, 0x20);
+        assert_eq!(c.read_buf[2064 / 4 + 3] & 0xFF, 0x21);
     }
 
     #[test]
