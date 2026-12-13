@@ -1,0 +1,45 @@
+//! Configuração persistida em `<config>/zeremu/config.json`.
+
+use anyhow::Context as _;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Pasta com as ISOs.
+    pub roms_dir: Option<PathBuf>,
+    /// Dump da BIOS (rom0, 4 MiB).
+    pub bios_path: Option<PathBuf>,
+    /// Posição da janela (`WindowPlacement::encode`).
+    pub placement: Option<String>,
+}
+
+fn path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("zeremu").join("config.json"))
+}
+
+impl Config {
+    /// Carrega do disco; arquivo ausente ou inválido vira configuração padrão.
+    pub fn load() -> Self {
+        let Some(p) = path() else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(&p) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, path = %p.display(), "config inválida, usando padrão");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let p = path().context("pasta de configuração do sistema desconhecida")?;
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("criar {}", dir.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(&p, json).with_context(|| format!("gravar {}", p.display()))
+    }
+}

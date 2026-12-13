@@ -1,0 +1,11 @@
+[package]
+name = "zeremu-core"
+version.workspace = true
+edition.workspace = true
+description = "Núcleo do zeremu: leitura de disco PS2, BIOS, ELF, barramento e CPU EE (R5900)"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

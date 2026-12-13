@@ -1,0 +1,19 @@
+[package]
+name = "zeremu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+zeremu-core.workspace = true
+zeremu-input.workspace = true
+higanbana-gpui.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rfd = "0.17"
+
+[lints]
+workspace = true

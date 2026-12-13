@@ -1,0 +1,12 @@
+[package]
+name = "zeremu-input"
+version.workspace = true
+edition.workspace = true
+description = "Controles do zeremu: gamepads do host mapeados para o DualShock 2"
+
+[dependencies]
+gilrs.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
