@@ -194,14 +194,20 @@ impl Zeremu {
         );
         let console = emu::Console::default();
         let screen = emu::Screen::default();
-        let (g, c, con, scr) = (
+        let pad = emu::PadLink::default();
+        if let Some(p) = self.pads.first() {
+            *pad.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = emu::pad_input(&p.state);
+        }
+        let (g, c, con, scr, pd) = (
             game.clone(),
             cancel.clone(),
             console.clone(),
             screen.clone(),
+            pad.clone(),
         );
         cx.spawn(
-            move || emu::run(&g, bios, &c, &con, &scr),
+            move || emu::run(&g, bios, &c, &con, &scr, &pd),
             |v: &mut Zeremu, out: emu::Outcome, cx| {
                 v.drain_console();
                 v.drain_screen();
@@ -233,6 +239,7 @@ impl Zeremu {
             cancel,
             console,
             screen,
+            pad,
         });
         self.screen = None;
         self.page = Page::Screen;
@@ -302,6 +309,17 @@ impl Zeremu {
         self.pad_view = self.pad_view.min(self.pads.len().saturating_sub(1));
         let pressed = self.pads.iter().fold(0u16, |acc, p| acc | p.state.buttons);
         let down = self.edges.update(pressed);
+        if let Some(s) = &self.session {
+            // Jogando: o primeiro controle vai para a porta 1 e a UI não reage aos botões.
+            let state = self.pads.first().map(|p| emu::pad_input(&p.state));
+            if let Ok(mut p) = s.pad.lock() {
+                *p = state.unwrap_or_default();
+            }
+            if self.page == Page::Screen {
+                cx.notify();
+                return;
+            }
+        }
         self.page_cycle(down);
         if self.page == Page::Library {
             self.gamepad_nav(down, cx);

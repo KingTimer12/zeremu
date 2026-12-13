@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeremu_core::ee::{GPR_NAMES, Trap};
 use zeremu_core::elf::Elf;
-use zeremu_core::{BiosInfo, Frame, GameInfo, IsoFile, Machine, StopReason};
+use zeremu_core::{BiosInfo, Frame, GameInfo, IsoFile, Machine, PadInput, StopReason};
+use zeremu_input::PadState;
 
 /// Instruções do EE por fatia no modo BIOS (entre leituras do console, da tela e do
 /// cancelamento); ~1/5 de quadro.
@@ -22,6 +23,21 @@ pub type Console = Arc<Mutex<Vec<String>>>;
 /// Último quadro do GS esperando a UI.
 pub type Screen = Arc<Mutex<Option<Frame>>>;
 
+/// Estado do controle da porta 1 que a UI manda para o núcleo.
+pub type PadLink = Arc<Mutex<PadInput>>;
+
+/// Converte o estado lido do host para o formato do núcleo (mesma ordem de bits).
+#[must_use]
+pub fn pad_input(s: &PadState) -> PadInput {
+    PadInput {
+        buttons: s.buttons,
+        lx: s.left.x,
+        ly: s.left.y,
+        rx: s.right.x,
+        ry: s.right.y,
+    }
+}
+
 /// Limite de instruções por sessão enquanto não há vídeo nem temporização real.
 pub const MAX_STEPS: u64 = 200_000_000;
 
@@ -32,6 +48,7 @@ pub struct Session {
     pub cancel: Arc<AtomicBool>,
     pub console: Console,
     pub screen: Screen,
+    pub pad: PadLink,
 }
 
 /// Resultado entregue à UI.
@@ -79,6 +96,7 @@ fn run_bios(
     cancel: &AtomicBool,
     console: &Mutex<Vec<String>>,
     screen: &Mutex<Option<Frame>>,
+    pad: &Mutex<PadInput>,
     mut detail: Vec<String>,
 ) -> Outcome {
     let started = Instant::now();
@@ -100,6 +118,9 @@ fn run_bios(
     let (mut ee, mut iop) = (LineSplitter::default(), LineSplitter::default());
     let mut executed = 0;
     let r = loop {
+        if let Ok(p) = pad.lock() {
+            m.set_pad(0, Some(*p));
+        }
         let r = m.run(BIOS_SLICE, cancel);
         executed += r.executed;
         let (e, i) = m.take_tty();
@@ -184,6 +205,7 @@ pub fn run(
     cancel: &AtomicBool,
     console: &Mutex<Vec<String>>,
     screen: &Mutex<Option<Frame>>,
+    pad: &Mutex<PadInput>,
 ) -> Outcome {
     let started = Instant::now();
     let mut detail = Vec::new();
@@ -194,7 +216,7 @@ pub fn run(
                     "BIOS {} ({}) carregada; ligando o console com o disco na bandeja",
                     info.version, info.region
                 ));
-                return run_bios(game, (&info, &rom, p), cancel, console, screen, detail);
+                return run_bios(game, (&info, &rom, p), cancel, console, screen, pad, detail);
             }
             Err(e) => detail.push(format!("BIOS ignorada: {e}")),
         }
@@ -278,7 +300,8 @@ mod tests {
         };
         let console = Mutex::new(Vec::new());
         let screen = Mutex::new(None);
-        let out = run(game, Some(bios), &cancel, &console, &screen);
+        let pad = Mutex::new(PadInput::default());
+        let out = run(game, Some(bios), &cancel, &console, &screen, &pad);
         stopper.join().expect("thread");
         let lines = console.into_inner().expect("lock");
         for l in out.detail.iter().chain(&lines) {
