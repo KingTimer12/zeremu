@@ -4,6 +4,7 @@ pub mod cdvd;
 mod dma;
 mod sio2;
 mod timers;
+pub(crate) mod vif;
 
 use crate::bus::Bus;
 use std::collections::HashMap;
@@ -58,6 +59,7 @@ pub(crate) struct Hw {
     mch_drd: u32,
     rdram_sdevid: u32,
     pub gs: crate::gs::Gs,
+    pub(crate) vif1: vif::Vif,
     /// Palavras escritas na FIFO do GIF (0x10006000) esperando completar um quadword.
     gif_fifo: [u32; 4],
     pub sif: dma::Sif,
@@ -200,6 +202,13 @@ impl Bus {
             0x1200_0000..0x1200_2000 => {
                 hw.gs.priv_write(a, v);
                 self.gs_irq();
+            }
+            0x1000_5000..0x1000_5010 => {
+                hw.vif1.fifo[((a >> 2) & 3) as usize] = v;
+                if a & 0xF == 0xC {
+                    let f = hw.vif1.fifo;
+                    self.vif1_feed(&f);
+                }
             }
             0x1000_6000..0x1000_6010 => {
                 hw.gif_fifo[((a >> 2) & 3) as usize] = v;

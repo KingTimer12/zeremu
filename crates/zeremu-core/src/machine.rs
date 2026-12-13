@@ -178,6 +178,15 @@ impl Machine {
         self.bus.hw.gs.display_frame()
     }
 
+    /// Resumo do VIF1 (depuração).
+    pub fn vif_stats(&self) -> String {
+        let v = &self.bus.hw.vif1;
+        format!(
+            "VIF1: {} qw DIRECT, {} UNPACK, {} MPG, {} MSCAL",
+            v.direct_qw, v.unpacks, v.mpgs, v.mscals
+        )
+    }
+
     /// Primitivas e pixels desenhados pelo GS desde o boot.
     pub fn gs_stats(&self) -> (u64, u64) {
         (self.bus.hw.gs.prims, self.bus.hw.gs.pixels)

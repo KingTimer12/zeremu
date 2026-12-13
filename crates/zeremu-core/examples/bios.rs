@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("syscalls: {:x?}", m.syscall_hist);
     let (prims, pixels) = m.gs_stats();
-    println!("GS: {prims} primitivas, {pixels} pixels");
+    println!("GS: {prims} primitivas, {pixels} pixels; {}", m.vif_stats());
     if let Ok(path) = std::env::var("ZEREMU_FRAME") {
         match m.current_frame() {
             Some(f) => {

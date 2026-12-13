@@ -39,7 +39,7 @@ pub struct Bus {
     pub(crate) spr: Box<[u8]>,
     pub(crate) iop_ram: Box<[u8]>,
     iop_spr: Box<[u8]>,
-    vu: Box<[u8]>,
+    pub(crate) vu: Box<[u8]>,
     pub(crate) hw: Hw,
     /// TLB do EE (escrita pelo kernel com `tlbwi`).
     pub tlb: Tlb,
