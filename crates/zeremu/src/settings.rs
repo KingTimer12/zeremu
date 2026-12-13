@@ -47,8 +47,17 @@ pub fn render(v: &Zeremu, cx: &mut RenderCx<'_, Zeremu>) -> Element<Zeremu> {
         .description("Imagens .iso nesta pasta aparecem na Biblioteca.")
         .render(cx);
     let bios = Field::new("BIOS", bios)
-        .description("Opcional por enquanto: o boot é direto pelo ELF do jogo.")
+        .description("Necessária para jogar: o console liga pela BIOS, como um PS2 de verdade.")
         .error(bios_err)
+        .render(cx);
+    let fast = Switch::new("fast-boot", v.cfg.fast_boot)
+        .on_change(|v: &mut Zeremu, on, _| {
+            v.cfg.fast_boot = on;
+            v.save_config();
+        })
+        .render(cx);
+    let fast = Field::new("Pular o menu da BIOS", fast)
+        .description("Carrega o jogo assim que o console liga, sem passar pela tela do PS2.")
         .render(cx);
     let save =
         Button::new("save", "Salvar")
@@ -72,7 +81,8 @@ pub fn render(v: &Zeremu, cx: &mut RenderCx<'_, Zeremu>) -> Element<Zeremu> {
         .gap(20.0)
         .max_w(640.0)
         .child(roms)
-        .child(bios);
+        .child(bios)
+        .child(fast);
     if let Some(Ok(info)) = &v.bios {
         body = body.child(
             Callout::new(CalloutKind::Success, "BIOS reconhecida")

@@ -90,15 +90,28 @@ fn find_nvm(bios: &Path) -> Option<(PathBuf, Vec<u8>)> {
 }
 
 /// Liga o console pela BIOS com o disco na bandeja e roda até o usuário parar.
+/// Canais entre a sessão e a UI.
+#[derive(Clone, Copy)]
+struct Links<'a> {
+    cancel: &'a AtomicBool,
+    console: &'a Mutex<Vec<String>>,
+    screen: &'a Mutex<Option<Frame>>,
+    pad: &'a Mutex<PadInput>,
+}
+
 fn run_bios(
     game: &GameInfo,
     (info, rom, bios_path): (&BiosInfo, &[u8], &Path),
-    cancel: &AtomicBool,
-    console: &Mutex<Vec<String>>,
-    screen: &Mutex<Option<Frame>>,
-    pad: &Mutex<PadInput>,
+    links: &Links<'_>,
+    fast_boot: bool,
     mut detail: Vec<String>,
 ) -> Outcome {
+    let Links {
+        cancel,
+        console,
+        screen,
+        pad,
+    } = *links;
     let started = Instant::now();
     let mut m = Machine::new();
     m.load_bios(rom);
@@ -112,6 +125,17 @@ fn run_bios(
     match std::fs::File::open(&game.path) {
         Ok(f) => m.insert_disc(Box::new(IsoFile(f))),
         Err(e) => detail.push(format!("disco não inserido: {e}")),
+    }
+    if fast_boot {
+        match game.read_boot_elf().map(|b| Elf::parse(&b)) {
+            Ok(Ok(elf)) => detail.push(if m.fast_boot(elf) {
+                format!("boot rápido: {} no lugar do menu", game.cnf.boot_path)
+            } else {
+                "BIOS sem OSDSYS; boot rápido ignorado".to_owned()
+            }),
+            Ok(Err(e)) => detail.push(format!("ELF inválido, indo pelo menu: {e}")),
+            Err(e) => detail.push(format!("ELF ilegível, indo pelo menu: {e}")),
+        }
     }
     m.boot_bios(info.region == "Europa");
     m.enable_video();
@@ -206,6 +230,7 @@ pub fn run(
     console: &Mutex<Vec<String>>,
     screen: &Mutex<Option<Frame>>,
     pad: &Mutex<PadInput>,
+    fast_boot: bool,
 ) -> Outcome {
     let started = Instant::now();
     let mut detail = Vec::new();
@@ -216,7 +241,13 @@ pub fn run(
                     "BIOS {} ({}) carregada; ligando o console com o disco na bandeja",
                     info.version, info.region
                 ));
-                return run_bios(game, (&info, &rom, p), cancel, console, screen, pad, detail);
+                let links = Links {
+                    cancel,
+                    console,
+                    screen,
+                    pad,
+                };
+                return run_bios(game, (&info, &rom, p), &links, fast_boot, detail);
             }
             Err(e) => detail.push(format!("BIOS ignorada: {e}")),
         }
@@ -301,7 +332,7 @@ mod tests {
         let console = Mutex::new(Vec::new());
         let screen = Mutex::new(None);
         let pad = Mutex::new(PadInput::default());
-        let out = run(game, Some(bios), &cancel, &console, &screen, &pad);
+        let out = run(game, Some(bios), &cancel, &console, &screen, &pad, true);
         stopper.join().expect("thread");
         let lines = console.into_inner().expect("lock");
         for l in out.detail.iter().chain(&lines) {

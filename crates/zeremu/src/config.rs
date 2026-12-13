@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Pasta com as ISOs.
@@ -13,6 +13,19 @@ pub struct Config {
     pub bios_path: Option<PathBuf>,
     /// Posição da janela (`WindowPlacement::encode`).
     pub placement: Option<String>,
+    /// Pula o menu da BIOS e carrega o jogo direto (boot rápido).
+    pub fast_boot: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            roms_dir: None,
+            bios_path: None,
+            placement: None,
+            fast_boot: true,
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
