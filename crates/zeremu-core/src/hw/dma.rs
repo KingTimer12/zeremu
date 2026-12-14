@@ -496,19 +496,69 @@ impl Bus {
         d.stat |= 1 << ch;
     }
 
+    /// DMA do scratchpad: modo normal, chain (origem no toSPR, destino no fromSPR) e
+    /// interleave (no lado da RAM, TQWC qwords copiados e SQWC pulados de cada vez).
     fn spr_transfer(&mut self, ch: usize) {
         let c = self.hw.dmac.chans[ch];
-        for i in 0..c.qwc {
-            let spr = 0x7000_0000 | ((c.sadr + i * 16) & 0x3FF0);
-            let mem = c.madr + i * 16;
-            if ch == EE_SPR_FROM {
-                let v = self.read128(spr);
-                self.write128(mem, v);
-            } else {
-                let v = self.read128(mem);
-                self.write128(spr, v);
+        let mode = (c.chcr >> 2) & 3;
+        let spr_at = |sadr: u32| 0x7000_0000 | (sadr & 0x3FF0);
+        let mut sadr = c.sadr;
+        if mode == 1 && ch == EE_SPR_TO {
+            let words = self.source_words(ch, true);
+            for q in words.as_chunks::<4>().0 {
+                let v = q
+                    .iter()
+                    .rev()
+                    .fold(0u128, |acc, &w| (acc << 32) | u128::from(w));
+                self.write128(spr_at(sadr), v);
+                sadr = sadr.wrapping_add(16);
             }
+        } else if mode == 1 {
+            // destino em chain: as tags vêm do próprio scratchpad
+            for _ in 0..MAX_TAGS {
+                let raw = self.read128(spr_at(sadr));
+                sadr = sadr.wrapping_add(16);
+                let tag = Tag::parse(raw as u64);
+                {
+                    let c = &mut self.hw.dmac.chans[ch];
+                    c.chcr = (c.chcr & 0xFFFF) | ((raw as u32) & 0xFFFF_0000);
+                }
+                for i in 0..tag.qwc {
+                    let v = self.read128(spr_at(sadr));
+                    self.write128(dma_addr(tag.addr.wrapping_add(i * 16)), v);
+                    sadr = sadr.wrapping_add(16);
+                }
+                self.hw.dmac.chans[ch].madr = tag.addr.wrapping_add(tag.qwc * 16);
+                if tag.id == 7 || (tag.irq && c.chcr & CHCR_TIE != 0) {
+                    break;
+                }
+            }
+        } else {
+            let sqwc = self.hw.dmac.sqwc;
+            let (skip, run) = if mode == 2 {
+                (sqwc & 0xFF, (sqwc >> 16) & 0xFF)
+            } else {
+                (0, 0)
+            };
+            let mut madr = c.madr;
+            for i in 0..c.qwc {
+                let mem = dma_addr(madr);
+                if ch == EE_SPR_FROM {
+                    let v = self.read128(spr_at(sadr));
+                    self.write128(mem, v);
+                } else {
+                    let v = self.read128(mem);
+                    self.write128(spr_at(sadr), v);
+                }
+                sadr = sadr.wrapping_add(16);
+                madr = madr.wrapping_add(16);
+                if run != 0 && (i + 1) % run == 0 {
+                    madr = madr.wrapping_add(skip * 16);
+                }
+            }
+            self.hw.dmac.chans[ch].madr = madr;
         }
+        self.hw.dmac.chans[ch].sadr = sadr & 0x3FF0;
         self.ee_dma_finish(ch);
     }
 
@@ -536,6 +586,11 @@ impl Bus {
             let raw = self.read128(dma_addr(c.tadr));
             let tag = Tag::parse(raw as u64);
             if tte && chcr & CHCR_TTE != 0 {
+                if ch == EE_SPR_TO {
+                    // o scratchpad recebe a tag inteira
+                    out.push(raw as u32);
+                    out.push((raw >> 32) as u32);
+                }
                 out.push((raw >> 64) as u32);
                 out.push((raw >> 96) as u32);
             }
@@ -906,5 +961,39 @@ mod tests {
         assert_eq!(bus.read32(0x3000), 0xA0);
         assert_eq!(bus.read32(0x300C), 0xA3);
         assert_eq!(bus.hw.dmac.stat & (1 << 5), 1 << 5);
+    }
+
+    #[test]
+    fn to_spr_chain_copies_every_tag_into_the_scratchpad() {
+        let mut bus = Bus::new();
+        // "ref" de 1 qword em 0x2000, depois "end" com 1 qword logo após a tag
+        bus.write128(0x1000, (3 << 28) | 1 | (0x2000u128 << 32));
+        bus.write128(0x1010, (7 << 28) | 1);
+        bus.write128(0x1020, 0xBBBB);
+        bus.write128(0x2000, 0xAAAA);
+        bus.write32(0x1000_D480, 0x100); // SADR
+        bus.write32(0x1000_D430, 0x1000); // TADR
+        bus.write32(0x1000_D400, 0x0000_0105); // chain, início
+        assert_eq!(bus.read128(0x7000_0100), 0xAAAA);
+        assert_eq!(bus.read128(0x7000_0110), 0xBBBB);
+        assert_eq!(bus.hw.dmac.stat & (1 << 9), 1 << 9);
+    }
+
+    #[test]
+    fn from_spr_interleave_skips_sqwc_qwords_in_ram() {
+        let mut bus = Bus::new();
+        for i in 0..4u32 {
+            bus.write128(0x7000_0000 + 16 * i, u128::from(i + 1));
+        }
+        bus.write32(0x1000_E030, (2 << 16) | 3); // TQWC 2, SQWC 3
+        bus.write32(0x1000_D010, 0x4000); // MADR
+        bus.write32(0x1000_D020, 4); // QWC
+        bus.write32(0x1000_D080, 0);
+        bus.write32(0x1000_D000, 0x0000_0108); // interleave, início
+        assert_eq!(bus.read128(0x4000), 1);
+        assert_eq!(bus.read128(0x4010), 2);
+        assert_eq!(bus.read128(0x4020), 0);
+        assert_eq!(bus.read128(0x4050), 3);
+        assert_eq!(bus.read128(0x4060), 4);
     }
 }
