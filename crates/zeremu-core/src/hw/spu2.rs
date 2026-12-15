@@ -27,7 +27,7 @@ const BASE: u32 = 0x1F90_0000;
 /// Filtros de predição do ADPCM (coeficientes / 64).
 const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Phase {
     #[default]
     Off,
@@ -66,7 +66,7 @@ fn fixed_volume(v: u16, last: i32) -> i32 {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct Voice {
     vol: [u16; 2],
     /// Volume efetivo de cada lado (lido em VOLXL/VOLXR).
@@ -267,7 +267,7 @@ impl Voice {
 }
 
 /// Uma transferência de DMA em andamento num núcleo.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct Job {
     madr: u32,
     /// Palavras de 32 bits que faltam (ADMA) ou 0 (manual, só esperando terminar).
@@ -277,7 +277,7 @@ struct Job {
     delay: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Core {
     voices: [Voice; 24],
     attr: u16,
@@ -314,6 +314,7 @@ impl Default for Core {
 }
 
 /// Os dois núcleos, a RAM de som e a saída a 48 kHz.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Spu2 {
     ram: Vec<u16>,
     cores: [Core; 2],

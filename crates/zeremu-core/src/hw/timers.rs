@@ -5,7 +5,7 @@ pub(crate) const EE_BUS_PER_HBLANK: u64 = 9_371;
 /// Ciclos do IOP por linha de vídeo.
 pub(crate) const IOP_PER_HBLANK: u64 = 2_350;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EeTimer {
     pub count: u32,
     pub mode: u32,
@@ -76,7 +76,7 @@ impl EeTimer {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IopTimer {
     pub count: u64,
     pub mode: u32,

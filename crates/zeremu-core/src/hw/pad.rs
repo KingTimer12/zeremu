@@ -2,7 +2,7 @@
 //! configuração e as consultas que a `padman` faz ao detectar o controle.
 
 /// Estado do controle vindo do host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PadInput {
     /// Bits de botão na ordem do protocolo (Select = bit 0 ... Quadrado = bit 15),
     /// 1 = pressionado.
@@ -30,7 +30,7 @@ impl Default for PadInput {
 /// Ordem dos 12 bytes de pressão: →, ←, ↑, ↓, △, ○, ✕, □, L1, R1, L2, R2 (bits do protocolo).
 const PRESSURE_BITS: [u16; 12] = [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9];
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Pad {
     pub input: PadInput,
     analog: bool,

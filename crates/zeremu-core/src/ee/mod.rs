@@ -42,7 +42,7 @@ pub const GPR_NAMES: [&str; 32] = [
 ];
 
 /// Estado do R5900.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cpu {
     /// Registradores de 128 bits (as instruções comuns usam os 64 de baixo).
     pub gpr: [u128; 32],
@@ -70,6 +70,7 @@ pub struct Cpu {
     /// Instruções macro do VU0 executadas.
     pub vu0_macro_skipped: u64,
     /// Últimos PCs executados (para depuração).
+    #[serde(with = "serde_big_array::BigArray")]
     pub history: [u32; 64],
 }
 

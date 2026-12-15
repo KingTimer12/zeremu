@@ -33,7 +33,7 @@ const IOP_VBLANK_OFF: u32 = 11;
 const IOP_SIO2: u32 = 17;
 
 /// Saída de texto de um processador.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Tty {
     buf: Vec<u8>,
 }
@@ -52,7 +52,7 @@ impl Tty {
 }
 
 /// Todo o hardware fora das CPUs e das memórias.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Hw {
     // EE
     pub intc_stat: u32,

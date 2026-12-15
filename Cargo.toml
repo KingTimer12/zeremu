@@ -16,6 +16,8 @@ oxideav-core = "0.1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bincode = "1.3"
+serde-big-array = "0.5"
 dirs = "6"
 gilrs = "0.11"
 cpal = "0.16"

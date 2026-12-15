@@ -44,7 +44,7 @@ const IOP_CHCR_START: u32 = 1 << 24;
 /// Limite de tags por transferência, contra listas em laço.
 const MAX_TAGS: usize = 1 << 16;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EeChan {
     pub chcr: u32,
     pub madr: u32,
@@ -54,7 +54,7 @@ pub(crate) struct EeChan {
     pub sadr: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Dmac {
     pub ctrl: u32,
     pub stat: u32,
@@ -168,7 +168,7 @@ impl Dmac {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IopChan {
     pub madr: u32,
     pub bcr: u32,
@@ -176,7 +176,7 @@ pub(crate) struct IopChan {
     pub tadr: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IopDma {
     pub chans: [IopChan; 14],
     pub dpcr: u32,
@@ -272,7 +272,7 @@ impl IopDma {
 }
 
 /// Registradores e filas da SIF.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Sif {
     pub mscom: u32,
     pub smcom: u32,

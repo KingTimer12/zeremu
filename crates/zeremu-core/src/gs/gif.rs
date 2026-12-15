@@ -6,7 +6,7 @@
 use super::{FOG, Gs, HWREG, PRIM, RGBAQ, ST, UV, XYZ2, XYZ3, XYZF2, XYZF3, bits};
 
 /// Estado de um caminho do GIF.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GifPath {
     /// Repetições que faltam no pacote atual (0 = esperando uma tag).
     nloop: u32,

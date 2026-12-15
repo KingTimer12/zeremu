@@ -23,7 +23,7 @@ const VF_LATENCY: u64 = 4;
 const MAX_STEPS: u64 = 4_000_000;
 
 /// Como o resultado da metade de cima é gravado.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     /// Registrador destino, atualizando os flags MAC/status.
     Fd,
@@ -36,7 +36,7 @@ enum Kind {
 /// Máscara dos campos xyzw no formato do VU (bit 3 = x ... bit 0 = w).
 type Dest = u32;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Vu {
     pub vf: [[f32; 4]; 32],
     pub vi: [u16; 16],

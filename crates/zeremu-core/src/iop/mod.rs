@@ -25,7 +25,7 @@ const STATUS_ISC: u32 = 1 << 16;
 const STATUS_BEV: u32 = 1 << 22;
 
 /// Estado do R3000A.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Iop {
     pub gpr: [u32; 32],
     pub pc: u32,

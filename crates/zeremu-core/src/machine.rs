@@ -46,7 +46,7 @@ pub struct RunReport {
 }
 
 /// Como a máquina foi iniciada.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BootMode {
     /// ELF do jogo direto na RAM, só o EE, syscalls em HLE.
     #[default]
@@ -56,7 +56,7 @@ pub enum BootMode {
 }
 
 /// PS2 (por enquanto só o EE e a memória).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Machine {
     pub bus: Bus,
     pub cpu: Cpu,
@@ -76,6 +76,9 @@ pub struct Machine {
     /// ELF do jogo que substitui o `OSDSYS` quando a BIOS for executá-lo (boot rápido).
     fast_boot: Option<Elf>,
 }
+
+/// Cabeçalho do savestate; o número muda quando o formato muda.
+const STATE_MAGIC: &[u8; 8] = b"ZEREMU\x00\x01";
 
 const SYS_SETUP_THREAD: u32 = 0x3C;
 const SYS_SETUP_HEAP: u32 = 0x3D;
@@ -150,6 +153,38 @@ impl Machine {
     pub fn load_nvm(&mut self, data: &[u8]) {
         let n = data.len().min(NVM_SIZE);
         self.bus.hw.cdvd.nvm[..n].copy_from_slice(&data[..n]);
+    }
+
+    /// Fotografa o estado inteiro da máquina (savestate).
+    ///
+    /// O disco e os memory cards ficam de fora: são do usuário e continuam os mesmos ao
+    /// carregar.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidState`] se a serialização falhar.
+    pub fn save_state(&self) -> crate::Result<Vec<u8>> {
+        let mut out = STATE_MAGIC.to_vec();
+        bincode::serialize_into(&mut out, self)
+            .map_err(|e| crate::Error::InvalidState(e.to_string()))?;
+        Ok(out)
+    }
+
+    /// Volta ao estado gravado por [`Machine::save_state`], mantendo disco e memory cards.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidState`] se os dados não forem um savestate desta versão.
+    pub fn load_state(&mut self, data: &[u8]) -> crate::Result<()> {
+        let body = data
+            .strip_prefix(STATE_MAGIC.as_slice())
+            .ok_or_else(|| crate::Error::InvalidState("cabeçalho desconhecido".into()))?;
+        let mut new: Self = bincode::deserialize(body)
+            .map_err(|e| crate::Error::InvalidState(e.to_string()))?;
+        new.bus.hw.cdvd.disc = self.bus.hw.cdvd.disc.take();
+        new.bus.hw.sio2.cards = std::mem::take(&mut self.bus.hw.sio2.cards);
+        *self = new;
+        Ok(())
     }
 
     /// Põe um disco na bandeja.
@@ -484,6 +519,32 @@ impl Machine {
 mod tests {
     use super::*;
     use crate::elf::tests::build_elf;
+
+    #[test]
+    fn load_state_resumes_exactly_where_save_state_was_taken() {
+        let entry = 0x0010_0000;
+        let code = [0x2508_0001, 0x0800_0000 | (entry >> 2), 0];
+        let elf = Elf::parse(&build_elf(entry, &code)).expect("elf");
+        let stop = AtomicBool::new(false);
+        let mut m = Machine::new();
+        m.boot_elf(&elf);
+        m.run(30, &stop);
+        let state = m.save_state().expect("save");
+
+        m.run(40, &stop);
+        let expected = (m.cpu.pc, m.cpu.r(8));
+        m.load_state(&state).expect("load");
+        assert_eq!(m.cpu.r(8), 10);
+        m.run(40, &stop);
+
+        assert_eq!((m.cpu.pc, m.cpu.r(8)), expected);
+    }
+
+    #[test]
+    fn load_state_rejects_foreign_data() {
+        let mut m = Machine::new();
+        assert!(m.load_state(b"not a savestate").is_err());
+    }
 
     #[test]
     fn boots_elf_and_runs_to_step_limit() {

@@ -16,7 +16,7 @@ const PAGES: u32 = 0x4000;
 pub const MEMCARD_SIZE: usize = PAGE * PAGES as usize;
 
 /// Um memory card de 8 MB.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Memcard {
     data: Vec<u8>,
     /// Página escolhida pelo último comando de setor.

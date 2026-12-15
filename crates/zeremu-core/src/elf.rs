@@ -6,7 +6,7 @@ const PT_LOAD: u32 = 1;
 const EM_MIPS: u16 = 8;
 
 /// Segmento carregável.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub vaddr: u32,
     /// Bytes do arquivo (o resto até `mem_size` é zero).
@@ -15,7 +15,7 @@ pub struct Segment {
 }
 
 /// ELF já interpretado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Elf {
     pub entry: u32,
     pub segments: Vec<Segment>,

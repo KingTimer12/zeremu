@@ -24,7 +24,7 @@ const VU_BASE: u32 = 0x1100_0000;
 const MAX_UNKNOWN: usize = 512;
 
 /// Contagem de acessos a registradores ainda não emulados.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IoStats {
     pub reads: u64,
     pub writes: u64,
@@ -33,6 +33,7 @@ pub struct IoStats {
 }
 
 /// Memórias do EE e do IOP e o hardware que os liga.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Bus {
     pub(crate) ram: Box<[u8]>,
     pub(crate) bios: Box<[u8]>,

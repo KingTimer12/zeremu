@@ -1,7 +1,7 @@
 //! TLB do R5900 (48 entradas), achatada numa tabela por página de 4 KiB para busca rápida.
 
 /// Uma entrada da TLB como o COP0 a escreve.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TlbEntry {
     pub page_mask: u32,
     pub entry_hi: u32,
@@ -33,7 +33,9 @@ pub enum Phys {
     Scratchpad(u32),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Tlb {
+    #[serde(with = "serde_big_array::BigArray")]
     pub entries: [TlbEntry; 48],
     pages: Box<[u32]>,
 }

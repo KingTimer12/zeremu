@@ -10,7 +10,7 @@ const RECV1_NO_DEVICE: u32 = 0x1D100;
 /// `RECV1` depois de falar com um dispositivo presente.
 const RECV1_CONNECTED: u32 = 0x1100;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Sio2 {
     send3: [u32; 16],
     send1: [u32; 4],
@@ -31,6 +31,8 @@ pub(crate) struct Sio2 {
     /// Controles nas portas 0 e 1 (`None` = porta vazia).
     pub pads: [Option<super::pad::Pad>; 2],
     /// Memory cards nas entradas 1 e 2 (`None` = entrada vazia).
+    /// Os cartões ficam fora do savestate: são arquivos do usuário e não voltam no tempo.
+    #[serde(skip)]
     pub cards: [Option<super::memcard::Memcard>; 2],
 }
 

@@ -16,7 +16,7 @@ pub(crate) const VU1_DATA: usize = 0xC000;
 const VU1_CODE_SIZE: usize = 0x4000;
 const VU1_DATA_SIZE: usize = 0x4000;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Vif {
     /// Comando em andamento (código completo) e os dados que ele ainda espera.
     code: u32,

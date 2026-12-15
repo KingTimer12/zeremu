@@ -183,7 +183,7 @@ enum Step {
 }
 
 /// Comando em andamento (esperando dados).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Pending {
     cmd: u32,
     /// Os bits a pular (FB) já foram pulados.
@@ -282,7 +282,27 @@ fn motion_table() -> Vec<(i32, u32, u32)> {
         .collect()
 }
 
-#[derive(Debug)]
+/// Espelho de [`DcPredictors`] para o savestate.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "DcPredictors")]
+struct DcPredictorsDef {
+    luma: i32,
+    cb: i32,
+    cr: i32,
+    intra_dc_precision: u8,
+}
+
+/// Espelho de [`IntraDcPredictors`] para o savestate.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "IntraDcPredictors")]
+struct IntraDcPredictorsDef {
+    y_past: i32,
+    cb_past: i32,
+    cr_past: i32,
+    past_intra_address: i32,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Ipu {
     input: Vec<u8>,
     /// Posição de leitura em bits dentro de `input`.
@@ -299,7 +319,9 @@ pub(crate) struct Ipu {
     niq: Matrix,
     vq: [u16; 16],
     th: (u32, u32),
+    #[serde(with = "DcPredictorsDef")]
     dc: DcPredictors,
+    #[serde(with = "IntraDcPredictorsDef")]
     dc1: IntraDcPredictors,
     /// Endereço de macroblock corrente (MPEG-1).
     mba1: i32,

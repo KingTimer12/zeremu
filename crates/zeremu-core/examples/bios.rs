@@ -59,6 +59,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default();
         m.set_memcard(0, Some(card));
     }
+    let mut total = 0;
+    // `ZEREMU_LOAD=estado.bin`: continua de um savestate (o milhão gravado nele vira o ponto de
+    // partida; disco e memory card são os desta execução).
+    if let Ok(p) = std::env::var("ZEREMU_LOAD") {
+        let data = std::fs::read(&p)?;
+        let (head, state) = data.split_at_checked(8).ok_or("savestate truncado")?;
+        total = u64::from_le_bytes(head.try_into()?);
+        m.load_state(state)?;
+        println!("savestate {p} carregado em {total}M");
+    }
+    // `ZEREMU_SAVE=estado.bin@15000`: grava um savestate ao chegar no milhão indicado.
+    let save_at = std::env::var("ZEREMU_SAVE").ok().and_then(|v| {
+        let (file, at) = v.rsplit_once('@')?;
+        Some((file.to_owned(), at.parse::<u64>().ok()?))
+    });
     m.break_on_syscall = std::env::var("ZEREMU_BREAK_SYSCALL")
         .ok()
         .and_then(|v| u32::from_str_radix(&v, 16).ok());
@@ -75,7 +90,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last = None;
     let cancel = AtomicBool::new(false);
     let t = std::time::Instant::now();
-    let mut total = 0;
     let mut audio: Vec<[i16; 2]> = Vec::new();
     // `ZEREMU_PAD=2800:40,2810:0`: botões (bits do protocolo) a partir do milhão indicado.
     let pad = schedule("ZEREMU_PAD");
@@ -94,6 +108,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let r = m.run(1_000_000, &cancel);
         m.take_audio(&mut audio);
         total += 1;
+        if let Some((file, at)) = &save_at
+            && *at == total
+        {
+            let mut out = total.to_le_bytes().to_vec();
+            out.extend(m.save_state()?);
+            std::fs::write(file, &out)?;
+            println!("savestate gravado em {file} ({total}M, {} MiB)", out.len() >> 20);
+        }
         if snaps.iter().any(|(at, _)| *at == total)
             && let Some(f) = &last
         {

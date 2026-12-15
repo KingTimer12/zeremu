@@ -59,7 +59,7 @@ pub(crate) fn bits(v: u64, lo: u32, len: u32) -> u32 {
 }
 
 /// Um quadro pronto para a tela, em RGBA8.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
@@ -67,7 +67,7 @@ pub struct Frame {
 }
 
 /// Um vértice já decodificado.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Vertex {
     /// Posição em pixels de janela (com 4 bits de fração).
     pub x: i32,
@@ -84,7 +84,7 @@ pub(crate) struct Vertex {
 }
 
 /// Transferência de imagem em andamento (host -> memória local).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Transfer {
     active: bool,
     x: u32,
@@ -95,8 +95,10 @@ struct Transfer {
 }
 
 /// O GS inteiro.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Gs {
     pub(crate) vram: Vec<u8>,
+    #[serde(with = "serde_big_array::BigArray")]
     pub(crate) regs: [u64; 0x63],
     /// Registradores privilegiados de PMODE a BGCOLOR (0x12000000 + i * 0x10).
     pub(crate) pregs: [u64; 15],
@@ -111,6 +113,7 @@ pub struct Gs {
     pub(crate) queued: usize,
     /// Vértices de leque guardam o primeiro.
     pub(crate) fan_first: Option<Vertex>,
+    #[serde(with = "serde_big_array::BigArray")]
     pub(crate) clut: [u32; 256],
     /// A CLUT carregada está em PSMCT16 (os valores são 16 bits).
     pub(crate) clut16: bool,

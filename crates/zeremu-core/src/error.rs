@@ -23,6 +23,8 @@ pub enum Error {
     InvalidBios(&'static str),
     #[error("ELF inválido: {0}")]
     InvalidElf(&'static str),
+    #[error("savestate inválido: {0}")]
+    InvalidState(String),
 }
 
 /// Resultado do núcleo.

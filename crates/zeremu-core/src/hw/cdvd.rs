@@ -41,9 +41,29 @@ impl DiscImage for IsoFile {
     }
 }
 
-#[derive(Debug)]
+/// (De)serializa a NVM como sequência de bytes.
+mod boxed_nvm {
+    use super::NVM_SIZE;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &[u8; NVM_SIZE], s: S) -> Result<S::Ok, S::Error> {
+        v.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<[u8; NVM_SIZE]>, D::Error> {
+        Vec::<u8>::deserialize(d)?
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| D::Error::custom("tamanho da NVM inválido"))
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Cdvd {
+    #[serde(with = "boxed_nvm")]
     pub nvm: Box<[u8; NVM_SIZE]>,
+    /// O disco não vai no savestate: quem carrega o estado insere a imagem de novo.
+    #[serde(skip)]
     pub disc: Option<Box<dyn DiscImage>>,
     n_cmd: u8,
     n_params: Vec<u8>,
