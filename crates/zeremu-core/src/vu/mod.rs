@@ -1,8 +1,8 @@
 //! Interpretador do micromodo do VU (usado pelo VU1).
 //!
 //! Cada instrução tem 64 bits: a metade de cima (FMAC: soma, multiplicação, ...) e a de baixo
-//! (inteiros, memória, desvios, divisor, EFU, XGKICK). Registradores VF saem na hora, como se o
-//! hardware sempre esperasse pelas dependências. O que não trava o pipeline tem latência: Q (DIV,
+//! (inteiros, memória, desvios, divisor, EFU, XGKICK). Um resultado VF fica pronto 4 ciclos depois;
+//! quem o lê antes trava até lá (o relógio avança, o valor já sai certo). O que não trava o pipeline tem latência: Q (DIV,
 //! SQRT, RSQRT) e P (EFU) só mudam depois de N ciclos, e as instruções FC*/FM*/FS* enxergam os
 //! flags de 4 ciclos atrás. Microprogramas otimizados contam com isso (lêem o Q do vértice
 //! anterior enquanto o divisor calcula o do próximo).
@@ -15,6 +15,9 @@ mod tests;
 
 /// Ciclos até um resultado da metade de cima aparecer nos flags lidos por FC*/FM*/FS*.
 const FLAG_LATENCY: u64 = 4;
+
+/// Ciclos até um registrador VF escrito poder ser lido sem travar.
+const VF_LATENCY: u64 = 4;
 
 /// Limite de instruções por chamada de microprograma, contra laços infinitos.
 const MAX_STEPS: u64 = 4_000_000;
@@ -52,8 +55,10 @@ pub struct Vu {
     /// Resultado do divisor / da EFU ainda em cálculo: (ciclo em que fica pronto, valor).
     q_pending: Option<(u64, f32)>,
     p_pending: Option<(u64, f32)>,
-    /// Ciclos executados (uma instrução por ciclo).
+    /// Ciclos executados (uma instrução por ciclo, mais as travas).
     cycle: u64,
+    /// Ciclo em que cada campo de cada VF fica pronto para leitura.
+    vf_ready: [[u64; 4]; 32],
     pub pc: u32,
     /// Tamanho da memória de código e de dados (16 KiB no VU1, 4 KiB no VU0).
     code_mask: u32,
@@ -125,6 +130,7 @@ impl Vu {
             q_pending: None,
             p_pending: None,
             cycle: 0,
+            vf_ready: [[0; 4]; 32],
             pc: 0,
             code_mask: code_size - 1,
             data_mask: data_size - 1,
@@ -244,8 +250,25 @@ impl Vu {
         for (k, x) in v.iter().enumerate() {
             if has(dest, k) {
                 self.vf[r][k] = *x;
+                self.vf_ready[r][k] = self.cycle + VF_LATENCY;
             }
         }
+    }
+
+    /// Trava até os campos lidos pela instrução estarem prontos.
+    fn stall(&mut self, upper: u32, lower: u32) {
+        let mut at = self.cycle;
+        for (r, mask) in upper_reads(upper)
+            .into_iter()
+            .chain(lower_reads(upper, lower))
+        {
+            for k in 0..4 {
+                if r != 0 && has(mask, k) {
+                    at = at.max(self.vf_ready[r][k]);
+                }
+            }
+        }
+        self.cycle = at;
     }
 
     fn set_vi(&mut self, r: usize, v: u16) {
@@ -313,6 +336,7 @@ impl Vu {
     /// Executa uma instrução; devolve o destino se for um desvio tomado.
     fn step(&mut self, upper: u32, lower: u32, pc: u32, io: &mut VuIo) -> Option<u32> {
         self.cycle += 1;
+        self.stall(upper, lower);
         self.sync();
         let before = [self.mac, self.status, self.clip];
         let r = self.step_inner(upper, lower, pc, io);
@@ -326,6 +350,7 @@ impl Vu {
     /// Termina tudo o que está em andamento (fim/início de microprograma, acesso do EE).
     fn settle(&mut self) {
         self.flag_queue.clear();
+        self.vf_ready = [[0; 4]; 32];
         self.seen = [self.mac, self.status, self.clip];
         if let Some((_, v)) = self.q_pending.take() {
             self.q = v;
@@ -783,5 +808,58 @@ impl Vu {
             }
         }
         gs.paths[0].eop = false;
+    }
+}
+
+/// Registradores VF (e campos) que a metade de cima lê: até dois pares (registrador, campos).
+fn upper_reads(ins: u32) -> [(usize, Dest); 2] {
+    let dest = (ins >> 21) & 0xF;
+    let ft = ((ins >> 16) & 0x1F) as usize;
+    let fs = ((ins >> 11) & 0x1F) as usize;
+    let bc = 8 >> (ins & 3);
+    let op = ins & 0x3F;
+    let none = (0, 0);
+    match op {
+        0x00..=0x1B => [(fs, dest), (ft, bc)],
+        0x1C..=0x27 => [(fs, dest), none],
+        0x28..=0x2F => [(fs, dest), (ft, dest)],
+        0x3C..=0x3F => {
+            let ext = (op & 3) | (((ins >> 6) & 0x1F) << 2);
+            match ext {
+                0x00..=0x0F | 0x18..=0x1B => [(fs, dest), (ft, bc)],
+                0x1F => [(fs, 0xE), (ft, 0x1)],
+                0x10..=0x17 | 0x1C..=0x27 => [(fs, dest), none],
+                0x28..=0x2D => [(fs, dest), (ft, dest)],
+                0x2E => [(fs, 0xE), (ft, 0xE)],
+                _ => [none, none],
+            }
+        }
+        _ => [none, none],
+    }
+}
+
+/// Registradores VF que a metade de baixo lê (nada quando ela é uma constante para I).
+fn lower_reads(upper: u32, ins: u32) -> [(usize, Dest); 2] {
+    let none = (0, 0);
+    if upper & (1 << 31) != 0 {
+        return [none, none];
+    }
+    let dest = (ins >> 21) & 0xF;
+    let ft = ((ins >> 16) & 0x1F) as usize;
+    let fs = ((ins >> 11) & 0x1F) as usize;
+    let fsf = 8 >> ((ins >> 21) & 3);
+    let ftf = 8 >> ((ins >> 23) & 3);
+    match ins >> 25 {
+        0x01 => [(fs, dest), none],
+        0x40 if ins & 0x3C == 0x3C => match (ins & 3) | (((ins >> 6) & 0x1F) << 2) {
+            0x30 | 0x35 | 0x37 => [(fs, dest), none],
+            0x31 => [(fs, 0xF), none],
+            0x38 | 0x3A => [(fs, fsf), (ft, ftf)],
+            0x39 => [(ft, ftf), none],
+            0x3C | 0x42 | 0x43 | 0x78..=0x7E => [(fs, fsf), none],
+            0x70..=0x76 => [(fs, 0xF), none],
+            _ => [none, none],
+        },
+        _ => [none, none],
     }
 }

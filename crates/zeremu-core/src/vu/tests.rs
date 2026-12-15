@@ -192,3 +192,30 @@ fn clip_flag_reads_lag_four_cycles_behind() {
     assert_eq!(vu.vi[2], 0);
     assert_eq!(vu.vi[3], 1);
 }
+
+#[test]
+fn reading_a_busy_register_stalls_so_older_flags_become_visible() {
+    let mut data = vec![0u8; 0x4000];
+    for (k, v) in [2.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+        data[k * 4..k * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    let lq = XYZW | (1 << 16);
+    let clip = (0x7 << 21) | (1 << 16) | (1 << 11) | 0x1FF;
+    // ADD.xyzw fd, fs, ft
+    let add = |fd: u32, fs: u32, ft: u32| XYZW | (ft << 16) | (fs << 11) | (fd << 6) | 0x28;
+    let fcget = |it: u32| (0x1C << 25) | (it << 16);
+    let vu = run(
+        &[
+            (NOP_U, lq),
+            (clip, NOP_L),
+            (add(2, 1, 1), NOP_L),
+            // Lê vf2 logo depois de escrito: trava 3 ciclos e o CLIP já aparece.
+            (add(3, 2, 0) | E_BIT, fcget(2)),
+            (NOP_U, NOP_L),
+        ],
+        &mut data,
+        None,
+    );
+    assert_eq!(vu.vi[2], 1);
+    assert_eq!(vu.vf[3][0], 4.0);
+}
