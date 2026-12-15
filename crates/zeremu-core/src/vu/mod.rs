@@ -262,9 +262,9 @@ impl Vu {
             .into_iter()
             .chain(lower_reads(upper, lower))
         {
-            for k in 0..4 {
+            for (k, &ready) in self.vf_ready[r].iter().enumerate() {
                 if r != 0 && has(mask, k) {
-                    at = at.max(self.vf_ready[r][k]);
+                    at = at.max(ready);
                 }
             }
         }
