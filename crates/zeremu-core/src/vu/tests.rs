@@ -135,3 +135,60 @@ fn macro_add_and_ctc2_cfc2_round_trip() {
     // VCALLMS 0x10
     assert_eq!(vu.macro_op((0x10 << 6) | 0x38, &mut io), Some(0x80));
 }
+
+#[test]
+fn q_keeps_the_old_value_until_the_divider_finishes() {
+    let mut data = vec![0u8; 0x4000];
+    for (k, v) in [6.0f32, 2.0, 0.0, 1.0].iter().enumerate() {
+        data[k * 4..k * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    let lq = XYZW | (1 << 16);
+    // DIV Q, vf1x, vf1y
+    let div = 0x8000_0000 | (1 << 23) | (1 << 16) | (1 << 11) | 0x3BC;
+    let waitq = 0x8000_03BF;
+    // MULq vfN, vf1, Q
+    let mulq = |fd: u32| XYZW | (1 << 11) | (fd << 6) | 0x1C;
+    let vu = run(
+        &[
+            (NOP_U, lq),
+            (NOP_U, div),
+            (mulq(2), NOP_L),
+            (NOP_U, waitq),
+            (mulq(3) | E_BIT, NOP_L),
+            (NOP_U, NOP_L),
+        ],
+        &mut data,
+        None,
+    );
+    assert_eq!(vu.vf[2][0], 0.0, "Q ainda é o antigo logo após o DIV");
+    assert_eq!(vu.vf[3][0], 18.0, "WAITQ espera o resultado");
+}
+
+#[test]
+fn clip_flag_reads_lag_four_cycles_behind() {
+    let mut data = vec![0u8; 0x4000];
+    // vf1 = (2, 0, 0, 1): x fora de +w
+    for (k, v) in [2.0f32, 0.0, 0.0, 1.0].iter().enumerate() {
+        data[k * 4..k * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    let lq = XYZW | (1 << 16);
+    // CLIPw.xyz vf1, vf1
+    let clip = (0x7 << 21) | (1 << 16) | (1 << 11) | 0x1FF;
+    // FCGET vi2 / vi3
+    let fcget = |it: u32| (0x1C << 25) | (it << 16);
+    let vu = run(
+        &[
+            (NOP_U, lq),
+            (clip, NOP_L),
+            (NOP_U, fcget(2)),
+            (NOP_U, NOP_L),
+            (NOP_U, NOP_L),
+            (NOP_U | E_BIT, fcget(3)),
+            (NOP_U, NOP_L),
+        ],
+        &mut data,
+        None,
+    );
+    assert_eq!(vu.vi[2], 0);
+    assert_eq!(vu.vi[3], 1);
+}

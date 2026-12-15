@@ -1,14 +1,20 @@
 //! Interpretador do micromodo do VU (usado pelo VU1).
 //!
 //! Cada instrução tem 64 bits: a metade de cima (FMAC: soma, multiplicação, ...) e a de baixo
-//! (inteiros, memória, desvios, divisor, EFU, XGKICK). As latências do pipeline não são
-//! modeladas: o resultado sai na hora, como se o hardware sempre esperasse pelas dependências.
+//! (inteiros, memória, desvios, divisor, EFU, XGKICK). Registradores VF saem na hora, como se o
+//! hardware sempre esperasse pelas dependências. O que não trava o pipeline tem latência: Q (DIV,
+//! SQRT, RSQRT) e P (EFU) só mudam depois de N ciclos, e as instruções FC*/FM*/FS* enxergam os
+//! flags de 4 ciclos atrás. Microprogramas otimizados contam com isso (lêem o Q do vértice
+//! anterior enquanto o divisor calcula o do próximo).
 //! Dentro da mesma instrução, a parte de baixo lê os registradores antes da escrita da de cima.
 
 use crate::gs::Gs;
 
 #[cfg(test)]
 mod tests;
+
+/// Ciclos até um resultado da metade de cima aparecer nos flags lidos por FC*/FM*/FS*.
+const FLAG_LATENCY: u64 = 4;
 
 /// Limite de instruções por chamada de microprograma, contra laços infinitos.
 const MAX_STEPS: u64 = 4_000_000;
@@ -39,6 +45,15 @@ pub struct Vu {
     mac: u32,
     status: u32,
     clip: u32,
+    /// Flags (MAC, status, clip) como as instruções FC*/FM*/FS* os enxergam.
+    seen: [u32; 3],
+    /// Flags a publicar: (ciclo em que ficam visíveis, MAC, status, clip).
+    flag_queue: std::collections::VecDeque<(u64, [u32; 3])>,
+    /// Resultado do divisor / da EFU ainda em cálculo: (ciclo em que fica pronto, valor).
+    q_pending: Option<(u64, f32)>,
+    p_pending: Option<(u64, f32)>,
+    /// Ciclos executados (uma instrução por ciclo).
+    cycle: u64,
     pub pc: u32,
     /// Tamanho da memória de código e de dados (16 KiB no VU1, 4 KiB no VU0).
     code_mask: u32,
@@ -105,6 +120,11 @@ impl Vu {
             mac: 0,
             status: 0,
             clip: 0,
+            seen: [0; 3],
+            flag_queue: std::collections::VecDeque::new(),
+            q_pending: None,
+            p_pending: None,
+            cycle: 0,
             pc: 0,
             code_mask: code_size - 1,
             data_mask: data_size - 1,
@@ -138,8 +158,8 @@ impl Vu {
             18 => self.clip,
             20 => self.r,
             21 => self.i.to_bits(),
-            22 => self.q.to_bits(),
-            23 => self.p.to_bits(),
+            22 => self.q_pending.map_or(self.q, |(_, v)| v).to_bits(),
+            23 => self.p_pending.map_or(self.p, |(_, v)| v).to_bits(),
             26 => self.pc / 8,
             _ => 0,
         }
@@ -149,11 +169,20 @@ impl Vu {
     pub fn ctrl_write(&mut self, r: usize, v: u32) {
         match r {
             0..=15 => self.set_vi(r, v as u16),
-            16 => self.status = (self.status & 0x3F) | (v & 0xFC0),
-            18 => self.clip = v & 0xFF_FFFF,
+            16 => {
+                self.status = (self.status & 0x3F) | (v & 0xFC0);
+                self.seen[1] = self.status;
+            }
+            18 => {
+                self.clip = v & 0xFF_FFFF;
+                self.seen[2] = self.clip;
+            }
             20 => self.r = (v & 0x7F_FFFF) | 0x3F80_0000,
             21 => self.i = f32::from_bits(v),
-            22 => self.q = f32::from_bits(v),
+            22 => {
+                self.q = f32::from_bits(v);
+                self.q_pending = None;
+            }
             _ => {}
         }
     }
@@ -174,6 +203,8 @@ impl Vu {
                 }
             }
         }
+        // No modo macro o EE espera cada resultado (latências não aparecem).
+        self.settle();
         None
     }
 
@@ -249,6 +280,7 @@ impl Vu {
             self.pc = a & self.code_mask;
         }
         self.runs += 1;
+        self.settle();
         let mut branch: Option<u32> = None;
         let mut ending = false;
         for _ in 0..MAX_STEPS {
@@ -280,6 +312,62 @@ impl Vu {
 
     /// Executa uma instrução; devolve o destino se for um desvio tomado.
     fn step(&mut self, upper: u32, lower: u32, pc: u32, io: &mut VuIo) -> Option<u32> {
+        self.cycle += 1;
+        self.sync();
+        let before = [self.mac, self.status, self.clip];
+        let r = self.step_inner(upper, lower, pc, io);
+        let after = [self.mac, self.status, self.clip];
+        if after != before {
+            self.flag_queue.push_back((self.cycle + FLAG_LATENCY, after));
+        }
+        r
+    }
+
+    /// Termina tudo o que está em andamento (fim/início de microprograma, acesso do EE).
+    fn settle(&mut self) {
+        self.flag_queue.clear();
+        self.seen = [self.mac, self.status, self.clip];
+        if let Some((_, v)) = self.q_pending.take() {
+            self.q = v;
+        }
+        if let Some((_, v)) = self.p_pending.take() {
+            self.p = v;
+        }
+    }
+
+    /// Publica o que ficou pronto até o ciclo atual.
+    fn sync(&mut self) {
+        while let Some(&(at, f)) = self.flag_queue.front() {
+            if at > self.cycle {
+                break;
+            }
+            self.seen = f;
+            self.flag_queue.pop_front();
+        }
+        if let Some((at, v)) = self.q_pending
+            && at <= self.cycle
+        {
+            self.q = v;
+            self.q_pending = None;
+        }
+        if let Some((at, v)) = self.p_pending
+            && at <= self.cycle
+        {
+            self.p = v;
+            self.p_pending = None;
+        }
+    }
+
+    /// Nova operação no divisor: a anterior termina antes (o hardware trava até lá).
+    fn start_q(&mut self, v: f32, latency: u64) {
+        if let Some((at, old)) = self.q_pending.take() {
+            self.q = old;
+            self.cycle = self.cycle.max(at);
+        }
+        self.q_pending = Some((self.cycle + latency, fix(v)));
+    }
+
+    fn step_inner(&mut self, upper: u32, lower: u32, pc: u32, io: &mut VuIo) -> Option<u32> {
         let up = self.upper(upper);
         if upper & (1 << 31) != 0 {
             // A metade de baixo é uma constante para o registrador I.
@@ -475,18 +563,24 @@ impl Vu {
             }
             0x08 => self.set_vi(it, (vi(is) + imm15) as u16),
             0x09 => self.set_vi(it, vi(is).wrapping_sub(imm15) as u16),
-            0x10 => self.vi[1] = u16::from(self.clip & 0xFF_FFFF == imm24),
-            0x11 => self.clip = imm24,
-            0x12 => self.vi[1] = u16::from(self.clip & imm24 != 0),
-            0x13 => self.vi[1] = u16::from((self.clip | imm24) & 0xFF_FFFF == 0xFF_FFFF),
-            0x14 => self.set_vi(it, u16::from(self.status & 0xFFF == imm12)),
-            0x15 => self.status = (self.status & 0x3F) | (imm12 & 0xFC0),
-            0x16 => self.set_vi(it, (self.status & imm12) as u16),
-            0x17 => self.set_vi(it, ((self.status | imm12) & 0xFFF) as u16),
-            0x18 => self.set_vi(it, u16::from(self.mac & 0xFFFF == vi(is))),
-            0x1A => self.set_vi(it, (self.mac & vi(is)) as u16),
-            0x1B => self.set_vi(it, ((self.mac | vi(is)) & 0xFFFF) as u16),
-            0x1C => self.set_vi(it, (self.clip & 0xFFF) as u16),
+            0x10 => self.vi[1] = u16::from(self.seen[2] & 0xFF_FFFF == imm24),
+            0x11 => {
+                self.clip = imm24;
+                self.seen[2] = imm24;
+            }
+            0x12 => self.vi[1] = u16::from(self.seen[2] & imm24 != 0),
+            0x13 => self.vi[1] = u16::from((self.seen[2] | imm24) & 0xFF_FFFF == 0xFF_FFFF),
+            0x14 => self.set_vi(it, u16::from(self.seen[1] & 0xFFF == imm12)),
+            0x15 => {
+                self.status = (self.status & 0x3F) | (imm12 & 0xFC0);
+                self.seen[1] = (self.seen[1] & 0x3F) | (imm12 & 0xFC0);
+            }
+            0x16 => self.set_vi(it, (self.seen[1] & imm12) as u16),
+            0x17 => self.set_vi(it, ((self.seen[1] | imm12) & 0xFFF) as u16),
+            0x18 => self.set_vi(it, u16::from(self.seen[0] & 0xFFFF == vi(is))),
+            0x1A => self.set_vi(it, (self.seen[0] & vi(is)) as u16),
+            0x1B => self.set_vi(it, ((self.seen[0] | vi(is)) & 0xFFFF) as u16),
+            0x1C => self.set_vi(it, (self.seen[2] & 0xFFF) as u16),
             0x20 => return Some(rel(imm11)),
             0x21 => {
                 self.set_vi(it, ((pc + 16) / 8) as u16);
@@ -571,10 +665,23 @@ impl Vu {
                             }
                         }
                     }
-                    0x38 => self.q = fix(self.vf[fs][fsf] / self.vf[ft][ftf]),
-                    0x39 => self.q = fix(self.vf[ft][ftf].abs().sqrt()),
-                    0x3A => self.q = fix(self.vf[fs][fsf] / self.vf[ft][ftf].abs().sqrt()),
-                    0x3B | 0x7B => {}
+                    0x38 => self.start_q(self.vf[fs][fsf] / self.vf[ft][ftf], 7),
+                    0x39 => self.start_q(self.vf[ft][ftf].abs().sqrt(), 7),
+                    0x3A => self.start_q(self.vf[fs][fsf] / self.vf[ft][ftf].abs().sqrt(), 13),
+                    0x3B => {
+                        // WAITQ
+                        if let Some((at, v)) = self.q_pending.take() {
+                            self.q = v;
+                            self.cycle = self.cycle.max(at);
+                        }
+                    }
+                    0x7B => {
+                        // WAITP
+                        if let Some((at, v)) = self.p_pending.take() {
+                            self.p = v;
+                            self.cycle = self.cycle.max(at);
+                        }
+                    }
                     0x3C => self.set_vi(it, self.vf[fs][fsf].to_bits() as u16),
                     0x3D => {
                         let v = f32::from_bits(i32::from(vi(is) as i16) as u32);
@@ -626,7 +733,17 @@ impl Vu {
         let s = self.vf[fs];
         let x = s[fsf];
         let sq = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
-        self.p = fix(match ext {
+        let latency = match ext {
+            0x70 => 11,
+            0x71 | 0x72 | 0x79 => 18,
+            0x73 => 24,
+            0x74 | 0x75 | 0x7D => 54,
+            0x76 | 0x78 | 0x7A => 12,
+            0x7C => 29,
+            0x7E => 44,
+            _ => return,
+        };
+        let v = fix(match ext {
             0x70 => sq,
             0x71 => 1.0 / sq,
             0x72 => sq.sqrt(),
@@ -640,8 +757,14 @@ impl Vu {
             0x7C => x.sin(),
             0x7D => x.atan(),
             0x7E => (-x).exp(),
-            _ => self.p,
+            _ => return,
         });
+        // A EFU também só aceita uma operação por vez.
+        if let Some((at, old)) = self.p_pending.take() {
+            self.p = old;
+            self.cycle = self.cycle.max(at);
+        }
+        self.p_pending = Some((self.cycle + latency, v));
     }
 
     /// Manda ao GS (PATH1) os pacotes GIF a partir de `addr` até o que tem EOP.
