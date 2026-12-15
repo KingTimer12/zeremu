@@ -20,9 +20,16 @@ use oxideav_mpeg12video::mb_address_increment::{MbAddressIncrement, MbAddressInc
 use oxideav_mpeg12video::motion_vector::encode_motion_component;
 use oxideav_mpeg12video::mpeg1_block_decoder::{decode_intra_block, decode_non_intra_block};
 use oxideav_mpeg12video::mpeg2_block_dc::{ColourComponent, DcPredictors};
-use oxideav_mpeg12video::mpeg2_block_decoder::{BlockContext, decode_block};
-use oxideav_mpeg12video::mpeg2_dequantize::{DEFAULT_NON_INTRA_WEIGHT, quantiser_scale};
-use oxideav_mpeg12video::mpeg2_inverse_scan::inverse_scan_table;
+use oxideav_mpeg12video::idct::idct_8x8_from_i32;
+use oxideav_mpeg12video::mpeg2_block_dc::decode_dc_block;
+use oxideav_mpeg12video::mpeg2_block_decoder::BlockContext;
+use oxideav_mpeg12video::mpeg2_dct_coeff::{
+    CoefficientPosition, DctCoeff, DctCoeffStep, TableSelection,
+};
+use oxideav_mpeg12video::mpeg2_dequantize::{
+    BlockCoding, DEFAULT_NON_INTRA_WEIGHT, inverse_quantise_block, quantiser_scale,
+};
+use oxideav_mpeg12video::mpeg2_inverse_scan::{apply_inverse_scan, inverse_scan_table};
 use oxideav_mpeg12video::picture_header::PictureCodingType;
 use oxideav_mpeg12video::sequence_extension::ChromaFormat;
 
@@ -38,7 +45,9 @@ const CTRL_WRITABLE: u32 = 0x07F3_0000;
 const CTRL_RST: u32 = 1 << 30;
 
 /// Sem dados suficientes, recomeçamos depois: abaixo disto um erro de leitura é "falta dado".
-const LOW_WATER_BITS: usize = 8192;
+/// Um macrobloco com quantização fina e só códigos de escape (24 bits por coeficiente) passa
+/// de 9000 bits, então o limite fica bem acima disso.
+const LOW_WATER_BITS: usize = 32768;
 
 /// Matriz default de quantização intra (zig-zag já aplicado: ordem natural).
 const DEFAULT_INTRA: [[u8; 8]; 8] = oxideav_mpeg12video::dequantize::DEFAULT_INTRA_QUANT;
@@ -103,7 +112,7 @@ impl Picture {
                         4 => ColourComponent::Cb,
                         _ => ColourComponent::Cr,
                     };
-                    decode_block(r, ctx, dc.m2, comp, intra, weight)?.f_pel
+                    decode_block(r, ctx, dc.m2, comp, intra, weight)?
                 }
             };
         }
@@ -112,6 +121,58 @@ impl Picture {
         }
         Ok(out)
     }
+}
+
+/// Um bloco MPEG-2 (§7.2–7.5) como o hardware o lê: um coeficiente que passaria da posição 63
+/// encerra o bloco, e os 2 bits do lugar do fim de bloco são consumidos (como o libmpeg2, que os
+/// emuladores seguem). O decodificador estrito do crate rejeitaria o macroblock inteiro, e o
+/// jogo ficaria esperando a saída do BDEC para sempre.
+fn decode_block(
+    r: &mut BitReader<'_>,
+    ctx: &BlockContext,
+    dc: &mut DcPredictors,
+    comp: ColourComponent,
+    intra: bool,
+    weight: &Matrix,
+) -> MpegResult<[[i16; 8]; 8]> {
+    let mut qfs = [0i16; 64];
+    let mut i = 0usize;
+    let mut position = CoefficientPosition::First;
+    if intra {
+        qfs[0] = decode_dc_block(r, dc, comp)?.qfs_zero as i16;
+        i = 1;
+        position = CoefficientPosition::Next;
+    }
+    let table = TableSelection::from_context(ctx.intra_vlc_format, intra);
+    loop {
+        let before = *r;
+        let step = DctCoeffStep::parse(r, table, position)?;
+        match step.symbol {
+            DctCoeff::RunLevel {
+                run, signed_level, ..
+            } => {
+                i += usize::from(run);
+                if i >= 64 {
+                    *r = before;
+                    r.skip(2).map_err(|_| oxideav_mpeg12video::Error::ShortHeader)?;
+                    break;
+                }
+                qfs[i] = signed_level;
+                i += 1;
+                position = CoefficientPosition::Next;
+            }
+            DctCoeff::EndOfBlock => break,
+        }
+    }
+    let qf = apply_inverse_scan(&qfs, ctx.alternate_scan).map(|row| row.map(i32::from));
+    let coding = if intra {
+        BlockCoding::Intra
+    } else {
+        BlockCoding::NonIntra
+    };
+    let dc_mult = 8 >> ctx.intra_dc_precision.min(3);
+    let f = inverse_quantise_block(&qf, coding, weight, ctx.quantiser_scale_value, dc_mult);
+    Ok(idct_8x8_from_i32(&f))
 }
 
 /// Resultado de tentar um comando.
@@ -256,8 +317,9 @@ impl Ipu {
     /// Resumo do estado (depuração).
     pub(crate) fn debug(&self) -> String {
         format!(
-            "IPU ctrl={:x} pendente={:?} entrada={}B pos={} saída={}B lida={}",
+            "IPU ctrl={:x} cmds={:?} pendente={:?} entrada={}B pos={} saída={}B lida={}",
             self.read_ctrl(),
+            self.stats,
             self.pending.map(|p| p.cmd),
             self.input.len(),
             self.pos,
@@ -931,6 +993,17 @@ mod tests {
         assert_eq!(ipu.out_qwords(), 2 * 64);
         let q = ipu.pop_qword().unwrap();
         assert_eq!(q as u32, 0x4082_8282);
+    }
+
+    #[test]
+    fn bdec_waits_when_a_large_macroblock_may_still_be_arriving() {
+        // ~9600 bits que ainda não formam um macrobloco: com quantização fina um macrobloco
+        // pode ser maior que isso, então o comando espera em vez de terminar sem saída.
+        let mut ipu = Ipu::default();
+        feed_bytes(&mut ipu, &[0; 1200]);
+        ipu.command(0x2601_0000);
+        assert!(ipu.busy());
+        assert_eq!(ipu.out_qwords(), 0);
     }
 
     #[test]
