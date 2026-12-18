@@ -247,7 +247,8 @@ impl Bus {
         let mut out: Vec<(u32, [Option<u32>; 4])> = Vec::with_capacity(num as usize);
         for i in 0..num {
             let cycle = i % wl;
-            let dst = addr + (i / wl) * cl + cycle;
+            // Pula (CL > WL) ou preenche (WL > CL): cada ciclo ocupa max(CL, WL) quadwords.
+            let dst = addr + (i / wl) * cl.max(wl) + cycle;
             let fill = wl > cl && cycle >= cl;
             let mut comp = [0u32; 4];
             if !fill {
@@ -389,6 +390,21 @@ mod tests {
         assert_eq!(w(VU0_DATA + 2 * 16), 9);
         assert_eq!(w(VU1_DATA + 2 * 16), 0, "não vaza para o VU1");
         assert_eq!(bus.hw.vu0_start, Some(Some(0)));
+    }
+
+    #[test]
+    fn fill_mode_writes_each_cycle_contiguously() {
+        let mut bus = Bus::new();
+        // STROW 9,9,9,9; STCYCL cl=1 wl=2; UNPACK V4-32 num=4 addr=0 (2 quadwords de dados)
+        let words = [
+            0x3000_0000, 9, 9, 9, 9, 0x0100_0201, 0x6C04_0000, 1, 2, 3, 4, 5, 6, 7, 8,
+        ];
+        bus.vif1_feed(&words);
+        let at = |q: usize| {
+            let o = VU1_DATA + q * 16;
+            u32::from_le_bytes(bus.vu[o..o + 4].try_into().unwrap())
+        };
+        assert_eq!([at(0), at(1), at(2), at(3)], [1, 9, 5, 9]);
     }
 
     #[test]
