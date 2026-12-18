@@ -299,7 +299,7 @@ impl Machine {
 
     /// Lê agora o quadro que o GS está exibindo.
     pub fn current_frame(&mut self) -> Option<crate::gs::Frame> {
-        self.bus.hw.gs.display_frame()
+        self.bus.hw.gs.display_frame_now()
     }
 
     /// Para com [`StopReason::Breakpoint`] na próxima escrita do EE no endereço físico de E/S `a`.

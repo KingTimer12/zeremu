@@ -730,7 +730,18 @@ impl Gs {
     /// Lê o quadro que o circuito de leitura ativo está mostrando.
     ///
     /// Na GPU o quadro é montado lá e só ele volta; a memória local da CPU não é atualizada.
+    /// Com GPU, devolve o quadro do vblank anterior para não esperar a placa (veja
+    /// [`Self::display_frame_now`]).
     pub fn display_frame(&mut self) -> Option<Frame> {
+        self.display_frame_inner(false)
+    }
+
+    /// Como [`Self::display_frame`], mas sempre o quadro de agora (espera a GPU).
+    pub fn display_frame_now(&mut self) -> Option<Frame> {
+        self.display_frame_inner(true)
+    }
+
+    fn display_frame_inner(&mut self, latest: bool) -> Option<Frame> {
         let pmode = self.pregs[0];
         let circuit = if pmode & 1 != 0 {
             0
@@ -756,7 +767,8 @@ impl Gs {
             height = (height / 2).max(1);
         }
         if let Some(g) = self.gpu.as_deref_mut() {
-            let rgba = g.display([fbp, fbw.max(1), psm, dbx, dby], width, height);
+            let (width, height, rgba) =
+                g.display([fbp, fbw.max(1), psm, dbx, dby], width, height, latest);
             return Some(Frame {
                 width,
                 height,

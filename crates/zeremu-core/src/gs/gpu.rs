@@ -29,6 +29,9 @@ const PAGES: usize = 512;
 const MAX_PRIMS: usize = 1 << 16;
 const MAX_AUX: usize = 8 << 20;
 const MAX_CMDS: usize = 8192;
+/// Envia o que já está pronto a cada tantas primitivas, para a GPU desenhar enquanto a CPU
+/// emula o resto do quadro.
+const EAGER_PRIMS: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -89,6 +92,12 @@ impl Pages {
     }
 }
 
+struct FrameSlot {
+    buf: wgpu::Buffer,
+    size: (u32, u32),
+    mapped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 struct Sized {
     buf: wgpu::Buffer,
     cap: u64,
@@ -108,7 +117,11 @@ pub(crate) struct GpuGs {
     staging: wgpu::Buffer,
     /// Quadro montado por `cs_display` e sua cópia legível pela CPU.
     frame: wgpu::Buffer,
-    frame_staging: wgpu::Buffer,
+    /// Duas cópias legíveis: uma recebe o quadro novo enquanto a outra é lida.
+    frame_staging: [FrameSlot; 2],
+    /// Quadro enviado no vblank anterior, ainda não lido.
+    pending: Option<usize>,
+    next_slot: usize,
     /// prims, ctxs, aux, params
     bufs: [Option<Sized>; 4],
     prims: Vec<u32>,
@@ -231,11 +244,15 @@ impl GpuGs {
             FRAME_BYTES,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
-        let frame_staging = buffer(
-            "frame-readback",
-            FRAME_BYTES,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        );
+        let frame_staging = [0, 1].map(|_| FrameSlot {
+            buf: buffer(
+                "frame-readback",
+                FRAME_BYTES,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ),
+            size: (0, 0),
+            mapped: Default::default(),
+        });
         Some(Self {
             device,
             queue,
@@ -250,6 +267,8 @@ impl GpuGs {
             staging,
             frame,
             frame_staging,
+            pending: None,
+            next_slot: 0,
             bufs: [None, None, None, None],
             prims: Vec::new(),
             ctxs: Vec::new(),
@@ -533,6 +552,9 @@ impl GpuGs {
             params: pad([tx0 as u32, ty0 as u32, tw as u32, ranges as u32]),
             groups: (tw as u32, th as u32),
         });
+        if self.prims.len() / PRIM_WORDS >= EAGER_PRIMS {
+            self.flush();
+        }
     }
 
     // ---------- envio ----------
@@ -699,10 +721,18 @@ impl GpuGs {
         self.staging.unmap();
     }
 
-    /// Monta na GPU o quadro exibido e traz só ele (`width * height` pixels RGBA) para a CPU.
+    /// Monta na GPU o quadro exibido e devolve (largura, altura, RGBA) de um quadro pronto.
     ///
+    /// Com `latest = false` o quadro novo fica na fila e volta o do vblank anterior, então a CPU
+    /// não espera a GPU terminar (um quadro de atraso). Com `latest = true` espera o novo.
     /// `src` = (fbp, fbw, psm, dbx, dby); `width`/`height` até 1024.
-    pub(crate) fn display(&mut self, src: [u32; 5], width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn display(
+        &mut self,
+        src: [u32; 5],
+        width: u32,
+        height: u32,
+        latest: bool,
+    ) -> (u32, u32, Vec<u8>) {
         let [fbp, fbw, psm, dbx, dby] = src;
         let bytes = u64::from(width) * u64::from(height) * 4;
         debug_assert!(bytes <= FRAME_BYTES);
@@ -712,30 +742,56 @@ impl GpuGs {
             (width.div_ceil(16), height.div_ceil(16)),
         );
         self.flush();
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        let s = &mut self.frame_staging[slot];
+        s.size = (width, height);
+        s.mapped.store(false, std::sync::atomic::Ordering::Release);
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("gs-frame"),
             });
-        enc.copy_buffer_to_buffer(&self.frame, 0, &self.frame_staging, 0, bytes);
+        enc.copy_buffer_to_buffer(&self.frame, 0, &s.buf, 0, bytes);
         self.queue.submit([enc.finish()]);
-        let mut rgba = vec![0u8; bytes as usize];
-        self.frame_staging
-            .map_async(wgpu::MapMode::Read, ..bytes, |r| {
-                if let Err(e) = r {
-                    tracing::error!(error = %e, "leitura do quadro falhou");
-                }
+        let done = s.mapped.clone();
+        s.buf
+            .map_async(wgpu::MapMode::Read, ..bytes, move |r| match r {
+                Ok(()) => done.store(true, std::sync::atomic::Ordering::Release),
+                Err(e) => tracing::error!(error = %e, "leitura do quadro falhou"),
             });
-        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+        let take = match self.pending.replace(slot) {
+            Some(prev) if !latest => prev,
+            prev => {
+                // Quer o mais novo: o anterior (se houver) só é descartado.
+                if let Some(p) = prev {
+                    self.read_slot(p);
+                }
+                self.pending = None;
+                slot
+            }
+        };
+        self.read_slot(take)
+    }
+
+    /// Espera a cópia de `slot` ficar legível, lê e libera.
+    fn read_slot(&mut self, slot: usize) -> (u32, u32, Vec<u8>) {
+        let s = &self.frame_staging[slot];
+        let (w, h) = s.size;
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        let mut rgba = vec![0u8; bytes as usize];
+        if !s.mapped.load(std::sync::atomic::Ordering::Acquire)
+            && let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely())
+        {
             tracing::error!(error = %e, "GPU não terminou");
-            return rgba;
+            return (w, h, rgba);
         }
-        match self.frame_staging.get_mapped_range(..bytes) {
+        match s.buf.get_mapped_range(..bytes) {
             Ok(view) => rgba.copy_from_slice(&view),
             Err(e) => tracing::error!(error = %e, "quadro não mapeou"),
         }
-        self.frame_staging.unmap();
-        rgba
+        s.buf.unmap();
+        (w, h, rgba)
     }
 
     /// Substitui a memória local e a CLUT da GPU pelas da CPU (ao ligar ou carregar estado).
@@ -1062,7 +1118,7 @@ mod tests {
             }
             let (a, b) = (
                 soft.display_frame().expect("quadro"),
-                gpu.display_frame().expect("quadro"),
+                gpu.display_frame_now().expect("quadro"),
             );
             assert_eq!((a.width, a.height), (b.width, b.height));
             assert!(a.rgba == b.rgba, "quadro diferente (dispfb {dispfb:#x})");
