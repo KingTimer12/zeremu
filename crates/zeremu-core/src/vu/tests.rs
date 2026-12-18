@@ -272,3 +272,29 @@ fn vu0_waits_on_m_bit_loop_until_the_ee_releases_it() {
         [1.0, 2.0, 3.0, 4.0]
     );
 }
+
+#[test]
+fn vu0_wait_loop_costs_no_steps_and_a_forced_finish_gives_up_at_once() {
+    const M_BIT: u32 = 1 << 29;
+    let ibgtz_vi1_self = 0x5A00_0FFF;
+    let c = code(&[(NOP_U | M_BIT, ibgtz_vi1_self), (NOP_U, NOP_L)]);
+    let mut data = vec![0u8; 0x1000];
+    let mut vu = Vu::new(0x1000, 0x1000);
+    vu.ctrl_write(1, 1);
+    let mut io = VuIo {
+        code: &c,
+        data: &mut data,
+        gs: None,
+        top: 0,
+        itop: 0,
+    };
+    vu.start(Some(0));
+    vu.follow(&mut io, 1_000_000);
+    assert!(vu.is_running(), "segue esperando o EE");
+    assert!(vu.steps < 10, "não girou um milhão de vezes: {}", vu.steps);
+
+    // Esperar o fim com vi1 ainda > 0 é um impasse: desiste sem gastar `MAX_STEPS`.
+    vu.resume(&mut io, false);
+    assert!(!vu.is_running());
+    assert!(vu.steps < 10, "{}", vu.steps);
+}

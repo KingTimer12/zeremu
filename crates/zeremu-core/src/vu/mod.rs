@@ -370,8 +370,9 @@ impl Vu {
                 return;
             }
             let pc = self.pc & self.code_mask & !7;
+            let mask = self.code_mask;
             let at = |o: u32| {
-                let b = (o & self.code_mask) as usize;
+                let b = (o & mask) as usize;
                 u32::from_le_bytes([io.code[b], io.code[b + 1], io.code[b + 2], io.code[b + 3]])
             };
             let lower = at(pc);
@@ -384,6 +385,26 @@ impl Vu {
             let taken = self.step(upper, lower, pc, io);
             if let Some(t) = taken {
                 self.branch = Some(t & self.code_mask);
+                // Laço de espera (`ibgtz vi1, self` com NOPs): nada muda até o EE mexer nos
+                // registradores. Acompanhando o EE, pula direto para o ciclo pedido; quando
+                // alguém espera o fim do programa, é o mesmo impasse que `MAX_STEPS` acabaria
+                // detectando, então desiste já.
+                if t & self.code_mask == pc
+                    && upper & 0x7FF == 0x2FF
+                    && at(pc + 8) == 0x8000_033C
+                    && at(pc + 12) & 0x7FF == 0x2FF
+                    && !(stop_at_m && upper & (1 << 29) != 0)
+                {
+                    self.pc = next & self.code_mask;
+                    if until == u64::MAX {
+                        self.running = false;
+                        self.branch = None;
+                        self.ending = false;
+                    } else {
+                        self.cycle = self.cycle.max(until);
+                    }
+                    return;
+                }
             }
             self.pc = next & self.code_mask;
             if self.ending {
@@ -415,7 +436,8 @@ impl Vu {
         let r = self.step_inner(upper, lower, pc, io);
         let after = [self.mac, self.status, self.clip];
         if after != before {
-            self.flag_queue.push_back((self.cycle + FLAG_LATENCY, after));
+            self.flag_queue
+                .push_back((self.cycle + FLAG_LATENCY, after));
         }
         r
     }
