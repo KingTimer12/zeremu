@@ -337,5 +337,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(p, c.image())?;
         println!("memory card salvo em {p}");
     }
+    if let Some(c) = m.memcard_mut(0) {
+        match ps2_memcard::MemoryCard::parse(c.image()).and_then(|card| card.saves()) {
+            Ok(saves) => {
+                for s in saves {
+                    let files: Vec<_> = s.files.iter().map(|f| format!("{} ({}B)", f.name, f.data.len())).collect();
+                    println!("save {}: {}", s.name, files.join(", "));
+                }
+            }
+            Err(e) => println!("memory card sem sistema de arquivos legível: {e}"),
+        }
+    }
     Ok(())
 }

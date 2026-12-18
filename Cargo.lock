@@ -1335,6 +1335,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "ps2-memcard"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f53910b639921ff6bd402020daf6594be023cfab2e3923bb1cf01a0f3630b0e"
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2626,6 +2632,7 @@ dependencies = [
  "bincode",
  "oxideav-core",
  "oxideav-mpeg12video",
+ "ps2-memcard",
  "serde",
  "serde-big-array",
  "thiserror 2.0.21",

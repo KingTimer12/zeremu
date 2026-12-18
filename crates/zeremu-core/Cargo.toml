@@ -12,5 +12,9 @@ serde.workspace = true
 bincode.workspace = true
 serde-big-array.workspace = true
 
+[dev-dependencies]
+ps2-memcard.workspace = true
+
 [lints]
 workspace = true
+
