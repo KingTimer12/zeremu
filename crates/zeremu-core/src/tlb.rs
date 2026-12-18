@@ -38,6 +38,9 @@ pub struct Tlb {
     #[serde(with = "serde_big_array::BigArray")]
     pub entries: [TlbEntry; 48],
     pages: Box<[u32]>,
+    /// Muda a cada `tlbwi`; o JIT descarta os blocos quando vê outro valor.
+    #[serde(skip)]
+    pub(crate) generation: u32,
 }
 
 impl std::fmt::Debug for Tlb {
@@ -51,6 +54,7 @@ impl Default for Tlb {
         Self {
             entries: [TlbEntry::default(); 48],
             pages: vec![0; 1 << 20].into_boxed_slice(),
+            generation: 0,
         }
     }
 }
@@ -79,6 +83,7 @@ impl Tlb {
             return;
         };
         self.unmap(&old);
+        self.generation = self.generation.wrapping_add(1);
         self.entries[index] = e;
         self.map(&e);
     }

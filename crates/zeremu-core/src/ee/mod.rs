@@ -5,6 +5,7 @@
 //! [`Trap::Unimplemented`].
 
 mod fpu;
+pub mod jit;
 mod mmi;
 #[cfg(test)]
 mod tests;

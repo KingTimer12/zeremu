@@ -71,6 +71,18 @@ pub struct Machine {
     pub break_at_pc: Option<u32>,
     /// Próximo id devolvido por CreateSema/CreateThread/AddIntcHandler.
     next_id: u32,
+    /// Recompilador do EE (criado na primeira execução; `ZEREMU_INTERP=1` desliga).
+    #[serde(skip)]
+    jit: Option<Box<crate::ee::jit::Jit>>,
+    #[serde(skip)]
+    jit_tried: bool,
+    /// Instruções do EE ainda sem a fatia correspondente do IOP.
+    #[serde(skip)]
+    iop_debt: u64,
+    /// Ciclo do EE em que o hardware anda o próximo bloco de `TICK` (agenda fixa: blocos
+    /// do JIT que passam do limite não atrasam o hardware).
+    #[serde(skip)]
+    tick_at: u64,
     /// Ponto de entrada do `OSDSYS` da BIOS carregada.
     osdsys_entry: Option<u32>,
     /// ELF do jogo que substitui o `OSDSYS` quando a BIOS for executá-lo (boot rápido).
@@ -179,8 +191,8 @@ impl Machine {
         let body = data
             .strip_prefix(STATE_MAGIC.as_slice())
             .ok_or_else(|| crate::Error::InvalidState("cabeçalho desconhecido".into()))?;
-        let mut new: Self = bincode::deserialize(body)
-            .map_err(|e| crate::Error::InvalidState(e.to_string()))?;
+        let mut new: Self =
+            bincode::deserialize(body).map_err(|e| crate::Error::InvalidState(e.to_string()))?;
         new.bus.hw.cdvd.disc = self.bus.hw.cdvd.disc.take();
         new.bus.hw.sio2.cards = std::mem::take(&mut self.bus.hw.sio2.cards);
         *self = new;
@@ -406,6 +418,13 @@ impl Machine {
 
     /// EE e IOP juntos: 8 instruções do EE para cada uma do IOP; o hardware anda em blocos.
     fn run_bios(&mut self, max_steps: u64, cancel: &AtomicBool) -> RunReport {
+        if !self.jit_tried {
+            self.jit_tried = true;
+            if std::env::var_os("ZEREMU_INTERP").is_none() {
+                self.jit = crate::ee::jit::Jit::new().map(Box::new);
+            }
+        }
+        let mut jit = self.jit.take();
         let start = self.cpu.cycles;
         let stop = 'run: loop {
             let done = self.cpu.cycles - start;
@@ -415,42 +434,55 @@ impl Machine {
             if done & 0xFFFF == 0 && cancel.load(Ordering::Relaxed) {
                 break StopReason::Cancelled;
             }
-            for _ in 0..TICK / IOP_DIVIDER {
-                for _ in 0..IOP_DIVIDER {
-                    let hw = &self.bus.hw;
-                    self.cpu.poll_interrupts(hw.ee_int0(), hw.ee_int1());
-                    if self.fast_boot.is_some() && self.osdsys_entry == Some(self.cpu.pc) {
-                        let elf = self.fast_boot.take().expect("checado acima");
-                        self.load_segments(&elf);
-                        self.cpu.jump_to(elf.entry);
-                    }
-                    if self.break_at_pc == Some(self.cpu.pc)
-                        || std::mem::take(&mut self.bus.hw.watch_hit)
-                    {
-                        break 'run StopReason::Breakpoint;
-                    }
-                    match self.cpu.step(&mut self.bus) {
-                        Ok(()) => {}
-                        Err(t @ Trap::Syscall { number, .. })
-                            if self.break_on_syscall == Some(number) =>
-                        {
-                            break 'run StopReason::Trap(t);
-                        }
-                        Err(Trap::Syscall { number, .. }) => {
-                            self.syscalls += 1;
-                            *self.syscall_hist.entry(number).or_default() += 1;
-                            self.cpu.exception(8);
-                        }
-                        Err(Trap::Break { .. }) => self.cpu.exception(9),
-                        Err(Trap::Overflow { .. }) => self.cpu.exception(12),
-                        Err(t @ Trap::Unimplemented { .. }) => break 'run StopReason::Trap(t),
-                    }
+            if self.tick_at.abs_diff(self.cpu.cycles) > 4 * TICK {
+                self.tick_at = self.cpu.cycles + TICK;
+            }
+            while self.cpu.cycles < self.tick_at {
+                let hw = &self.bus.hw;
+                self.cpu.poll_interrupts(hw.ee_int0(), hw.ee_int1());
+                if self.fast_boot.is_some() && self.osdsys_entry == Some(self.cpu.pc) {
+                    let elf = self.fast_boot.take().expect("checado acima");
+                    self.load_segments(&elf);
+                    self.cpu.jump_to(elf.entry);
                 }
-                self.iop.poll_interrupts(self.bus.hw.iop_irq());
-                if let Err(t) = self.iop.step(&mut self.bus) {
-                    break 'run StopReason::Iop(t);
+                if self.break_at_pc == Some(self.cpu.pc)
+                    || std::mem::take(&mut self.bus.hw.watch_hit)
+                {
+                    break 'run StopReason::Breakpoint;
+                }
+                let before = self.cpu.cycles;
+                // Com breakpoint, uma instrução por vez para parar no PC exato.
+                let res = match jit.as_mut() {
+                    Some(j) if self.break_at_pc.is_none() => j.run(&mut self.cpu, &mut self.bus),
+                    _ => self.cpu.step(&mut self.bus),
+                };
+                match res {
+                    Ok(()) => {}
+                    Err(t @ Trap::Syscall { number, .. })
+                        if self.break_on_syscall == Some(number) =>
+                    {
+                        break 'run StopReason::Trap(t);
+                    }
+                    Err(Trap::Syscall { number, .. }) => {
+                        self.syscalls += 1;
+                        *self.syscall_hist.entry(number).or_default() += 1;
+                        self.cpu.exception(8);
+                    }
+                    Err(Trap::Break { .. }) => self.cpu.exception(9),
+                    Err(Trap::Overflow { .. }) => self.cpu.exception(12),
+                    Err(t @ Trap::Unimplemented { .. }) => break 'run StopReason::Trap(t),
+                }
+                // Uma instrução do IOP a cada IOP_DIVIDER do EE.
+                self.iop_debt += self.cpu.cycles - before;
+                while self.iop_debt >= IOP_DIVIDER {
+                    self.iop_debt -= IOP_DIVIDER;
+                    self.iop.poll_interrupts(self.bus.hw.iop_irq());
+                    if let Err(t) = self.iop.step(&mut self.bus) {
+                        break 'run StopReason::Iop(t);
+                    }
                 }
             }
+            self.tick_at += TICK;
             self.bus.tick(TICK);
             self.bus.vu0_follow(&mut self.cpu.vu0, self.cpu.cycles);
             if let Some(addr) = self.bus.hw.vu0_start.take() {
@@ -458,6 +490,7 @@ impl Machine {
                 self.bus.vu0_run(&mut self.cpu.vu0, at);
             }
         };
+        self.jit = jit;
         RunReport {
             executed: self.cpu.cycles - start,
             pc: self.cpu.pc,

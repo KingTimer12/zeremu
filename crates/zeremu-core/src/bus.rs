@@ -20,6 +20,8 @@ const BIOS_END: u32 = BIOS_BASE + BIOS_SIZE as u32;
 const SPR_BASE: u32 = 0x7000_0000;
 const IOP_RAM_EE_BASE: u32 = 0x1C00_0000;
 const VU_BASE: u32 = 0x1100_0000;
+/// Granularidade (log2 bytes) com que o JIT acompanha escritas sobre código.
+pub(crate) const CODE_LINE_SHIFT: usize = 7;
 /// Quantos endereços de E/S desconhecidos guardar para diagnóstico.
 const MAX_UNKNOWN: usize = 512;
 
@@ -47,6 +49,12 @@ pub struct Bus {
     pub io: IoStats,
     /// Registradores desconhecidos acessados (endereço físico -> acessos).
     pub unknown_io: BTreeMap<u32, u64>,
+    /// Linhas de 128 bytes da RAM com código compilado pelo JIT (1 = tem bloco).
+    #[serde(skip)]
+    pub(crate) code_lines: Vec<u8>,
+    /// Linhas com código que foram escritas desde a última checagem do JIT.
+    #[serde(skip)]
+    pub(crate) dirty_lines: Vec<u32>,
 }
 
 impl std::fmt::Debug for Bus {
@@ -93,6 +101,8 @@ impl Bus {
             tlb: Tlb::default(),
             io: IoStats::default(),
             unknown_io: BTreeMap::new(),
+            code_lines: Vec::new(),
+            dirty_lines: Vec::new(),
         }
     }
 
@@ -154,6 +164,26 @@ impl Bus {
         }
     }
 
+    /// Onde fica o código de `vaddr` para o JIT: `Some(Some(off))` na RAM, `Some(None)` na
+    /// BIOS (nunca muda) e `None` fora delas (o JIT não compila).
+    pub(crate) fn code_location(&self, vaddr: u32) -> Option<Option<usize>> {
+        match self.ee_map(vaddr) {
+            Target::Ram(o) => Some(Some(o)),
+            Target::Bios(_) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Marca a linha de RAM `off` como contendo código compilado.
+    pub(crate) fn mark_code(&mut self, off: usize) {
+        if self.code_lines.is_empty() {
+            self.code_lines = vec![0; RAM_SIZE >> CODE_LINE_SHIFT];
+        }
+        if let Some(c) = self.code_lines.get_mut(off >> CODE_LINE_SHIFT) {
+            *c = 1;
+        }
+    }
+
     fn mem(&self, t: Target, n: usize) -> Option<&[u8]> {
         match t {
             Target::Ram(o) => region(&self.ram, o, n),
@@ -168,7 +198,16 @@ impl Bus {
 
     fn mem_mut(&mut self, t: Target, n: usize) -> Option<&mut [u8]> {
         let (m, o): (&mut [u8], usize) = match t {
-            Target::Ram(o) => (&mut self.ram, o),
+            Target::Ram(o) => {
+                let line = o >> CODE_LINE_SHIFT;
+                if let Some(c) = self.code_lines.get_mut(line)
+                    && *c != 0
+                {
+                    *c = 0;
+                    self.dirty_lines.push(line as u32);
+                }
+                (&mut self.ram, o)
+            }
             Target::Spr(o) => (&mut self.spr, o),
             Target::IopRam(o) => (&mut self.iop_ram, o),
             Target::IopSpr(o) => (&mut self.iop_spr, o),
