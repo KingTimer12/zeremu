@@ -21,6 +21,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read> ctxs: array<u32>;
 @group(0) @binding(4) var<storage, read> aux: array<u32>;
 @group(0) @binding(5) var<uniform> P: Params;
+@group(0) @binding(6) var<storage, read_write> frame: array<u32>;
 
 const PSMCT32: u32 = 0x00u;
 const PSMCT24: u32 = 0x01u;
@@ -220,6 +221,27 @@ fn cs_copy(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let v = read_pixel(P.p0.x, P.p0.y, P.p0.z, (P.p1.z + id.x) & 2047u, (P.p1.w + id.y) & 2047u);
     write_pixel(P.p0.w, P.p1.x, P.p1.y, (P.p2.x + id.x) & 2047u, (P.p2.y + id.y) & 2047u, v, 0u);
+}
+
+// ---------- saída de vídeo ----------
+// p0 = (fbp, fbw, psm, dbx), p1 = (dby, largura, altura). Uma palavra RGBA (A = 255) por pixel.
+
+@compute @workgroup_size(16, 16)
+fn cs_display(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = P.p1.y;
+    if id.x >= w || id.y >= P.p1.z {
+        return;
+    }
+    let psm = P.p0.z;
+    let x = (P.p0.w + id.x) & 2047u;
+    let y = (P.p1.x + id.y) & 2047u;
+    var c: u32;
+    if psm == PSMCT16 || psm == PSMCT16S {
+        c = expand16(read_pixel(psm, P.p0.x, P.p0.y, x, y));
+    } else {
+        c = read_pixel(PSMCT32, P.p0.x, P.p0.y, x, y);
+    }
+    frame[id.y * w + id.x] = c | 0xFF000000u;
 }
 
 // ---------- carga da CLUT ----------

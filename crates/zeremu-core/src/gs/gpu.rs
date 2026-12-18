@@ -18,6 +18,8 @@ pub(super) const PRIM_WORDS: usize = 50;
 const TILE: i32 = 16;
 const VRAM_BYTES: u64 = 4 << 20;
 const CLUT_BYTES: u64 = 1024;
+/// Maior quadro exibível: 1024x1024 RGBA.
+const FRAME_BYTES: u64 = 1024 * 1024 * 4;
 /// Alinhamento dos parâmetros de cada comando no buffer uniforme (offset dinâmico).
 const PARAM_STRIDE: u64 = 256;
 /// Páginas de 8 KiB na memória local.
@@ -34,6 +36,7 @@ enum Kind {
     Write,
     Copy,
     Clut,
+    Display,
 }
 
 #[derive(Clone, Copy)]
@@ -99,9 +102,13 @@ pub(crate) struct GpuGs {
     write: wgpu::ComputePipeline,
     copy: wgpu::ComputePipeline,
     clut: wgpu::ComputePipeline,
+    display: wgpu::ComputePipeline,
     vram: wgpu::Buffer,
     clut_buf: wgpu::Buffer,
     staging: wgpu::Buffer,
+    /// Quadro montado por `cs_display` e sua cópia legível pela CPU.
+    frame: wgpu::Buffer,
+    frame_staging: wgpu::Buffer,
     /// prims, ctxs, aux, params
     bufs: [Option<Sized>; 4],
     prims: Vec<u32>,
@@ -166,6 +173,7 @@ impl GpuGs {
                 storage(2, true),
                 storage(3, true),
                 storage(4, true),
+                storage(6, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -193,11 +201,12 @@ impl GpuGs {
                 cache: None,
             })
         };
-        let (draw, write, copy, clut) = (
+        let (draw, write, copy, clut, display) = (
             pipe("cs_draw"),
             pipe("cs_write"),
             pipe("cs_copy"),
             pipe("cs_clut"),
+            pipe("cs_display"),
         );
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -217,6 +226,16 @@ impl GpuGs {
             VRAM_BYTES + CLUT_BYTES,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
+        let frame = buffer(
+            "frame",
+            FRAME_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let frame_staging = buffer(
+            "frame-readback",
+            FRAME_BYTES,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
         Some(Self {
             device,
             queue,
@@ -225,9 +244,12 @@ impl GpuGs {
             write,
             copy,
             clut,
+            display,
             vram,
             clut_buf,
             staging,
+            frame,
+            frame_staging,
             bufs: [None, None, None, None],
             prims: Vec::new(),
             ctxs: Vec::new(),
@@ -597,6 +619,10 @@ impl GpuGs {
                     resource: bufs[2].as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: bufs[3],
@@ -620,6 +646,7 @@ impl GpuGs {
                     Kind::Write => (&self.write, (c.params[4].div_ceil(256), 1)),
                     Kind::Copy => (&self.copy, c.groups),
                     Kind::Clut => (&self.clut, c.groups),
+                    Kind::Display => (&self.display, c.groups),
                 };
                 if groups.0 == 0 || groups.1 == 0 {
                     continue;
@@ -670,6 +697,45 @@ impl GpuGs {
             Err(e) => tracing::error!(error = %e, "memória do GS não mapeou"),
         }
         self.staging.unmap();
+    }
+
+    /// Monta na GPU o quadro exibido e traz só ele (`width * height` pixels RGBA) para a CPU.
+    ///
+    /// `src` = (fbp, fbw, psm, dbx, dby); `width`/`height` até 1024.
+    pub(crate) fn display(&mut self, src: [u32; 5], width: u32, height: u32) -> Vec<u8> {
+        let [fbp, fbw, psm, dbx, dby] = src;
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        debug_assert!(bytes <= FRAME_BYTES);
+        self.push_cmd(
+            Kind::Display,
+            pad([fbp, fbw, psm, dbx, dby, width, height]),
+            (width.div_ceil(16), height.div_ceil(16)),
+        );
+        self.flush();
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gs-frame"),
+            });
+        enc.copy_buffer_to_buffer(&self.frame, 0, &self.frame_staging, 0, bytes);
+        self.queue.submit([enc.finish()]);
+        let mut rgba = vec![0u8; bytes as usize];
+        self.frame_staging
+            .map_async(wgpu::MapMode::Read, ..bytes, |r| {
+                if let Err(e) = r {
+                    tracing::error!(error = %e, "leitura do quadro falhou");
+                }
+            });
+        if let Err(e) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            tracing::error!(error = %e, "GPU não terminou");
+            return rgba;
+        }
+        match self.frame_staging.get_mapped_range(..bytes) {
+            Ok(view) => rgba.copy_from_slice(&view),
+            Err(e) => tracing::error!(error = %e, "quadro não mapeou"),
+        }
+        self.frame_staging.unmap();
+        rgba
     }
 
     /// Substitui a memória local e a CLUT da GPU pelas da CPU (ao ligar ou carregar estado).
@@ -973,6 +1039,33 @@ mod tests {
                 let (x, y) = ((r >> 32) as u32 % (130 * 16), (r >> 48) as u32 % (130 * 16));
                 gs.write_reg(XYZ2, xyz(x, y, k));
             }
+        }
+    }
+
+    #[test]
+    fn displayed_frame_matches_software_in_32_and_16_bits() {
+        let Some((mut soft, mut gpu)) = run(exact_scene) else {
+            return;
+        };
+        // 32 bits em fbp 0, depois 16 bits em fbp 0x40 (blocos) = página 2, com deslocamento.
+        for (dispfb, display) in [
+            (2u64 << 9, (99u64 << 32) | (79u64 << 44)),
+            (
+                2 | (2 << 9) | (u64::from(PSMCT16) << 15) | (3u64 << 32) | (5u64 << 43),
+                (60u64 << 32) | (40u64 << 44),
+            ),
+        ] {
+            for gs in [&mut soft, &mut gpu] {
+                gs.pregs[0] = 1;
+                gs.pregs[7] = dispfb;
+                gs.pregs[8] = display;
+            }
+            let (a, b) = (
+                soft.display_frame().expect("quadro"),
+                gpu.display_frame().expect("quadro"),
+            );
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(a.rgba == b.rgba, "quadro diferente (dispfb {dispfb:#x})");
         }
     }
 

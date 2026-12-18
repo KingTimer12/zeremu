@@ -429,7 +429,6 @@ impl Bus {
             hw.i_stat |= 1 << IOP_VBLANK_ON;
             hw.gs.raise(3); // VSINT
             if hw.video {
-                hw.gs.sync();
                 hw.frame = hw.gs.display_frame();
             }
             if std::mem::take(&mut hw.gs.irq) {

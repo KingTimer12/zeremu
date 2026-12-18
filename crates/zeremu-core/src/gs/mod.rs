@@ -728,7 +728,9 @@ impl Gs {
     // ---------- saída de vídeo ----------
 
     /// Lê o quadro que o circuito de leitura ativo está mostrando.
-    pub fn display_frame(&self) -> Option<Frame> {
+    ///
+    /// Na GPU o quadro é montado lá e só ele volta; a memória local da CPU não é atualizada.
+    pub fn display_frame(&mut self) -> Option<Frame> {
         let pmode = self.pregs[0];
         let circuit = if pmode & 1 != 0 {
             0
@@ -752,6 +754,14 @@ impl Gs {
         let smode2 = self.pregs[2];
         if smode2 & 3 == 3 {
             height = (height / 2).max(1);
+        }
+        if let Some(g) = self.gpu.as_deref_mut() {
+            let rgba = g.display([fbp, fbw.max(1), psm, dbx, dby], width, height);
+            return Some(Frame {
+                width,
+                height,
+                rgba,
+            });
         }
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         for y in 0..height {

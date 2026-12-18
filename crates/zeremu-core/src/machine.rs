@@ -299,7 +299,6 @@ impl Machine {
 
     /// Lê agora o quadro que o GS está exibindo.
     pub fn current_frame(&mut self) -> Option<crate::gs::Frame> {
-        self.bus.hw.gs.sync();
         self.bus.hw.gs.display_frame()
     }
 
