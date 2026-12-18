@@ -16,6 +16,10 @@ cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 ps2-memcard.workspace = true

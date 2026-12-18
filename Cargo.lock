@@ -2911,6 +2911,7 @@ name = "zeremu-core"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "bytemuck",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -2918,10 +2919,13 @@ dependencies = [
  "cranelift-native",
  "oxideav-core",
  "oxideav-mpeg12video",
+ "pollster",
  "ps2-memcard",
  "serde",
  "serde-big-array",
  "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]

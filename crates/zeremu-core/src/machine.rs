@@ -175,7 +175,8 @@ impl Machine {
     /// # Errors
     ///
     /// [`crate::Error::InvalidState`] se a serialização falhar.
-    pub fn save_state(&self) -> crate::Result<Vec<u8>> {
+    pub fn save_state(&mut self) -> crate::Result<Vec<u8>> {
+        self.bus.hw.gs.sync();
         let mut out = STATE_MAGIC.to_vec();
         bincode::serialize_into(&mut out, self)
             .map_err(|e| crate::Error::InvalidState(e.to_string()))?;
@@ -297,7 +298,8 @@ impl Machine {
     }
 
     /// Lê agora o quadro que o GS está exibindo.
-    pub fn current_frame(&self) -> Option<crate::gs::Frame> {
+    pub fn current_frame(&mut self) -> Option<crate::gs::Frame> {
+        self.bus.hw.gs.sync();
         self.bus.hw.gs.display_frame()
     }
 
@@ -312,7 +314,8 @@ impl Machine {
     }
 
     /// Lê um retângulo PSMCT32 da memória do GS (depuração).
-    pub fn read_fb(&self, fbp: u32, fbw: u32, width: u32, height: u32) -> crate::gs::Frame {
+    pub fn read_fb(&mut self, fbp: u32, fbw: u32, width: u32, height: u32) -> crate::gs::Frame {
+        self.bus.hw.gs.sync();
         let g = &self.bus.hw.gs;
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
@@ -329,7 +332,8 @@ impl Machine {
     }
 
     /// Registradores de vídeo do GS (depuração).
-    pub fn gs_debug(&self) -> String {
+    pub fn gs_debug(&mut self) -> String {
+        self.bus.hw.gs.sync();
         let g = &self.bus.hw.gs;
         let nz = g.vram.iter().filter(|&&b| b != 0).count();
         format!(
@@ -422,6 +426,13 @@ impl Machine {
             self.jit_tried = true;
             if std::env::var_os("ZEREMU_INTERP").is_none() {
                 self.jit = crate::ee::jit::Jit::new().map(Box::new);
+            }
+            // O GS vai para a placa de vídeo, a menos que ZEREMU_SOFTGS peça o software.
+            if std::env::var_os("ZEREMU_SOFTGS").is_none() {
+                match self.bus.hw.gs.enable_gpu() {
+                    Some(name) => tracing::info!(adapter = %name, "GS na GPU"),
+                    None => tracing::warn!("sem GPU utilizável; GS em software"),
+                }
             }
         }
         let mut jit = self.jit.take();

@@ -8,42 +8,43 @@ use super::{
 };
 
 /// Estado do pipeline de pixels para uma primitiva.
-struct Ctx {
-    fbp: u32,
-    fbw: u32,
-    fpsm: u32,
-    fbmsk: u32,
-    zbp: u32,
-    zpsm: u32,
-    zmsk: bool,
-    sc: [i32; 4],
-    test: u64,
-    alpha: u64,
-    abe: bool,
-    pabe: bool,
-    colclamp: bool,
-    fba: bool,
-    iip: bool,
-    tme: bool,
-    fge: bool,
-    fst: bool,
-    tex0: u64,
+pub(super) struct Ctx {
+    pub(super) fbp: u32,
+    pub(super) fbw: u32,
+    pub(super) fpsm: u32,
+    pub(super) fbmsk: u32,
+    pub(super) zbp: u32,
+    pub(super) zpsm: u32,
+    pub(super) zmsk: bool,
+    pub(super) sc: [i32; 4],
+    pub(super) test: u64,
+    pub(super) alpha: u64,
+    pub(super) abe: bool,
+    pub(super) pabe: bool,
+    pub(super) colclamp: bool,
+    pub(super) fba: bool,
+    pub(super) iip: bool,
+    pub(super) tme: bool,
+    pub(super) fge: bool,
+    pub(super) fst: bool,
+    pub(super) tex0: u64,
     /// Filtro bilinear (TEX1.MMAG/MMIN lineares).
-    linear: bool,
-    clamp: u64,
-    texa: u64,
-    fogcol: u64,
+    pub(super) linear: bool,
+    pub(super) clamp: u64,
+    pub(super) texa: u64,
+    pub(super) fogcol: u64,
+    pub(super) clut16: bool,
 }
 
 /// Um fragmento: cor (0..255, alfa com 0x80 = 1.0), profundidade e névoa.
 #[derive(Clone, Copy)]
-struct Frag {
-    rgba: [f32; 4],
-    z: f64,
-    s: f32,
-    t: f32,
-    q: f32,
-    fog: f32,
+pub(super) struct Frag {
+    pub(super) rgba: [f32; 4],
+    pub(super) z: f64,
+    pub(super) s: f32,
+    pub(super) t: f32,
+    pub(super) q: f32,
+    pub(super) fog: f32,
 }
 
 impl Frag {
@@ -63,11 +64,15 @@ impl Frag {
         }
     }
 
+    /// Interpola relativo ao vértice `a`: atributo igual nos três vértices sai exato (alfa 0x80
+    /// continua 0x80), e a profundidade é `za` mais a parte inteira do deslocamento. A GPU
+    /// (`gpu.wgsl`) usa a mesma fórmula.
     fn lerp3(a: &Self, b: &Self, c: &Self, w: [f32; 3]) -> Self {
-        let m = |x: f32, y: f32, z: f32| x * w[0] + y * w[1] + z * w[2];
+        let m = |x: f32, y: f32, z: f32| x + w[1] * (y - x) + w[2] * (z - x);
+        let dz = w[1] * (b.z as f32 - a.z as f32) + w[2] * (c.z as f32 - a.z as f32);
         Self {
             rgba: [0, 1, 2, 3].map(|i| m(a.rgba[i], b.rgba[i], c.rgba[i])),
-            z: f64::from(w[0]) * a.z + f64::from(w[1]) * b.z + f64::from(w[2]) * c.z,
+            z: a.z + f64::from(dz.floor()),
             s: m(a.s, b.s, c.s),
             t: m(a.t, b.t, c.t),
             q: m(a.q, b.q, c.q),
@@ -120,6 +125,7 @@ impl Gs {
             clamp: self.regs[CLAMP_1 + c],
             texa: self.regs[TEXA],
             fogcol: self.regs[FOGCOL],
+            clut16: self.clut16,
         }
     }
 
@@ -127,6 +133,10 @@ impl Gs {
         self.prims += 1;
         let c = self.ctx_state();
         let f = Frag::of(&v, c.fst);
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.point(&c, v.x >> 4, v.y >> 4, &f);
+            return;
+        }
         self.fragment(&c, v.x >> 4, v.y >> 4, f);
     }
 
@@ -148,7 +158,11 @@ impl Gs {
                 f.rgba = fb.rgba;
             }
             let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-            self.fragment(&c, x.floor() as i32, y.floor() as i32, f);
+            let (x, y) = (x.floor() as i32, y.floor() as i32);
+            match self.gpu.as_deref_mut() {
+                Some(g) => g.point(&c, x, y, &f),
+                None => self.fragment(&c, x, y, f),
+            }
         }
     }
 
@@ -164,6 +178,10 @@ impl Gs {
         let y0 = ((ay + 15) >> 4).max(c.sc[2]);
         let y1 = ((by + 15) >> 4).min(c.sc[3] + 1);
         if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.sprite(&c, [x0, y0, x1, y1], &a, &b, &fa, &fb);
             return;
         }
         let w = (b.x - a.x) as f32 / 16.0;
@@ -212,6 +230,16 @@ impl Gs {
         let miny = (a.y.min(b.y).min(v2.y) >> 4).max(c.sc[2]);
         let maxy = ((a.y.max(b.y).max(v2.y) + 15) >> 4).min(c.sc[3] + 1);
         if minx >= maxx || miny >= maxy {
+            return;
+        }
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.triangle(
+                &c,
+                [minx, miny, maxx, maxy],
+                [&a, &b, &v2],
+                [&fa, &fb, &fc],
+                area,
+            );
             return;
         }
         let edge = |p: &Vertex, q: &Vertex, x: i64, y: i64| {

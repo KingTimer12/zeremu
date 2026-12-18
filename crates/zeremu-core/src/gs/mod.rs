@@ -1,10 +1,12 @@
 //! Graphics Synthesizer: memória local de 4 MiB, registradores, transferências de imagem,
 //! o GIF que entrega pacotes ao GS e a leitura do quadro exibido.
 //!
-//! O desenho é feito em software, direto na memória local, no formato do hardware.
+//! O desenho é feito em software, direto na memória local, no formato do hardware, ou na placa
+//! de vídeo (`gpu.rs`) com a mesma memória num buffer da GPU.
 
 mod draw;
 mod gif;
+mod gpu;
 pub mod swizzle;
 
 use swizzle::*;
@@ -123,6 +125,10 @@ pub struct Gs {
     /// Pixels desenhados desde o boot (estatística).
     pub pixels: u64,
     pub prims: u64,
+    /// GS na placa de vídeo; quando ligado, a memória local de verdade está lá e `vram`/`clut`
+    /// só valem depois de [`Gs::sync`].
+    #[serde(skip)]
+    pub(crate) gpu: Option<Box<gpu::GpuGs>>,
 }
 
 impl std::fmt::Debug for Gs {
@@ -155,11 +161,31 @@ impl Default for Gs {
             paths: Default::default(),
             pixels: 0,
             prims: 0,
+            gpu: None,
         }
     }
 }
 
 impl Gs {
+    // ---------- placa de vídeo ----------
+
+    /// Passa a desenhar na placa de vídeo. Devolve o nome do adaptador, ou `None` se não houver
+    /// GPU utilizável (o GS continua em software).
+    pub fn enable_gpu(&mut self) -> Option<String> {
+        let mut g = gpu::GpuGs::new()?;
+        g.upload(&self.vram, &self.clut);
+        let name = g.adapter.clone();
+        self.gpu = Some(Box::new(g));
+        Some(name)
+    }
+
+    /// Traz a memória local e a CLUT da GPU para a CPU (no-op em software).
+    pub fn sync(&mut self) {
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.read_back(&mut self.vram, &mut self.clut);
+        }
+    }
+
     // ---------- memória local ----------
 
     #[inline]
@@ -567,6 +593,16 @@ impl Gs {
         let n = if eight { 256 } else { 16 };
         let base = if eight { 0 } else { (csa as usize * 16) & 0xFF };
         let texclut = self.regs[TEXCLUT];
+        if let Some(g) = self.gpu.as_deref_mut() {
+            let fmt = if cpsm == PSMCT32 || cpsm == PSMCT24 {
+                PSMCT32
+            } else {
+                PSMCT16
+            };
+            g.load_clut(cbp, fmt, csm, texclut as u32, eight, base as u32, n as u32);
+            self.clut16 = fmt == PSMCT16;
+            return;
+        }
         for i in 0..n {
             let (x, y) = if csm == 1 {
                 // CSM2: uma linha a partir de TEXCLUT.
@@ -593,6 +629,9 @@ impl Gs {
     fn start_transfer(&mut self) {
         let dir = bits(self.regs[TRXDIR], 0, 2);
         self.xfer = Transfer::default();
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.begin_write();
+        }
         match dir {
             0 => self.xfer.active = true,
             2 => self.local_copy(),
@@ -613,6 +652,10 @@ impl Gs {
         );
         let r = self.regs[TRXREG];
         let (w, h) = (bits(r, 0, 12), bits(r, 32, 12));
+        if let Some(g) = self.gpu.as_deref_mut() {
+            g.local_copy([spsm, sbp, sbw, sx, sy], [dpsm, dbp, dbw, dx, dy], w, h);
+            return;
+        }
         for y in 0..h {
             for x in 0..w {
                 let v = self.read_pixel(spsm, sbp, sbw, (sx + x) & 2047, (sy + y) & 2047);
@@ -668,7 +711,10 @@ impl Gs {
             return;
         }
         let (x, y) = ((dx + self.xfer.x) & 2047, (dy + self.xfer.y) & 2047);
-        self.write_pixel(psm, bp, bw, x, y, v, 0);
+        match self.gpu.as_deref_mut() {
+            Some(g) => g.write_pixel(psm, bp, bw, x, y, v),
+            None => self.write_pixel(psm, bp, bw, x, y, v, 0),
+        }
         self.xfer.x += 1;
         if self.xfer.x >= w {
             self.xfer.x = 0;
