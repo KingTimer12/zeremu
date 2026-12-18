@@ -452,6 +452,7 @@ impl Machine {
                 }
             }
             self.bus.tick(TICK);
+            self.bus.vu0_follow(&mut self.cpu.vu0, self.cpu.cycles);
             if let Some(addr) = self.bus.hw.vu0_start.take() {
                 let at = addr.unwrap_or(self.cpu.vu0.pc);
                 self.bus.vu0_run(&mut self.cpu.vu0, at);

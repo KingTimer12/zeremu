@@ -309,8 +309,12 @@ impl Bus {
         }
     }
 
-    /// Executa uma instrução macro do VU0 com acesso à memória de dados dele.
-    pub(crate) fn vu0_macro(&mut self, vu0: &mut crate::vu::Vu, ins: u32) -> Option<u32> {
+    /// Dá ao VU0 acesso à memória de código e de dados dele.
+    fn with_vu0<R>(
+        &mut self,
+        vu0: &mut crate::vu::Vu,
+        f: impl FnOnce(&mut crate::vu::Vu, &mut crate::vu::VuIo) -> R,
+    ) -> R {
         let (code, data) = self.vu[..VU0_DATA + VU0_SIZE].split_at_mut(VU0_DATA);
         let mut io = crate::vu::VuIo {
             code: &code[..VU0_SIZE],
@@ -319,20 +323,50 @@ impl Bus {
             top: 0,
             itop: 0,
         };
-        vu0.macro_op(ins, &mut io)
+        f(vu0, &mut io)
     }
 
-    /// Roda um microprograma do VU0 (VCALLMS) até o bit E.
+    /// Executa uma instrução macro do VU0 (antes, termina o microprograma em andamento).
+    pub(crate) fn vu0_macro(&mut self, vu0: &mut crate::vu::Vu, ins: u32) -> Option<u32> {
+        self.with_vu0(vu0, |vu, io| {
+            vu.resume(io, false);
+            vu.macro_op(ins, io)
+        })
+    }
+
+    /// VCALLMS: termina o microprograma anterior e começa outro, que roda até o
+    /// primeiro bit M (onde o EE pode trocar dados com ele) ou até o fim. Dali em
+    /// diante ele acompanha o EE ciclo a ciclo (`vu0_follow`).
+    pub(crate) fn vu0_call(&mut self, vu0: &mut crate::vu::Vu, addr: u32, ee_cycles: u64) {
+        self.with_vu0(vu0, |vu, io| {
+            vu.resume(io, false);
+            vu.start(Some(addr));
+            vu.resume(io, true);
+            vu.follow(io, ee_cycles);
+        });
+    }
+
+    /// Deixa o VU0 andar o tanto que o EE andou.
+    pub(crate) fn vu0_follow(&mut self, vu0: &mut crate::vu::Vu, ee_cycles: u64) {
+        self.with_vu0(vu0, |vu, io| vu.follow(io, ee_cycles));
+    }
+
+    /// Roda um microprograma do VU0 até o bit E.
     pub(crate) fn vu0_run(&mut self, vu0: &mut crate::vu::Vu, addr: u32) {
-        let (code, data) = self.vu[..VU0_DATA + VU0_SIZE].split_at_mut(VU0_DATA);
-        let mut io = crate::vu::VuIo {
-            code: &code[..VU0_SIZE],
-            data,
-            gs: None,
-            top: 0,
-            itop: 0,
-        };
-        vu0.run(Some(addr), &mut io);
+        self.with_vu0(vu0, |vu, io| {
+            vu.resume(io, false);
+            vu.run(Some(addr), io);
+        });
+    }
+
+    /// Transferência com interlock: o VU0 anda até o próximo bit M.
+    pub(crate) fn vu0_sync_m(&mut self, vu0: &mut crate::vu::Vu) {
+        self.with_vu0(vu0, |vu, io| vu.sync_m(io));
+    }
+
+    /// Termina o microprograma em andamento do VU0.
+    pub(crate) fn vu0_finish(&mut self, vu0: &mut crate::vu::Vu) {
+        self.with_vu0(vu0, |vu, io| vu.resume(io, false));
     }
 
     /// Dispara o microprograma do VU1 (`None` = continua de onde parou).

@@ -67,6 +67,19 @@ pub struct Vu {
     pub steps: u64,
     pub kicks: u64,
     pub runs: u64,
+    /// Microprograma em andamento (o VU0 pode parar num bit M e continuar depois).
+    /// Fora do savestate: o VU0 só fica parado entre duas instruções do EE.
+    #[serde(skip)]
+    running: bool,
+    /// Desvio já decidido, a tomar depois do delay slot.
+    #[serde(skip)]
+    branch: Option<u32>,
+    /// A instrução anterior tinha o bit E: a próxima (delay slot) é a última.
+    #[serde(skip)]
+    ending: bool,
+    /// Ciclo do EE até onde o VU0 já acompanhou (ele roda em paralelo ao EE).
+    #[serde(skip)]
+    ee_mark: u64,
 }
 
 impl Default for Vu {
@@ -137,6 +150,10 @@ impl Vu {
             steps: 0,
             kicks: 0,
             runs: 0,
+            running: false,
+            branch: None,
+            ending: false,
+            ee_mark: 0,
         }
     }
 
@@ -299,14 +316,59 @@ impl Vu {
 
     /// Roda um microprograma a partir de `start` (ou do PC atual) até o bit E.
     pub fn run(&mut self, start: Option<u32>, io: &mut VuIo) {
+        self.start(start);
+        self.resume(io, false);
+    }
+
+    /// Começa um microprograma sem executar nada ainda.
+    pub fn start(&mut self, start: Option<u32>) {
         if let Some(a) = start {
             self.pc = a & self.code_mask;
         }
         self.runs += 1;
         self.settle();
-        let mut branch: Option<u32> = None;
-        let mut ending = false;
+        self.running = true;
+        self.branch = None;
+        self.ending = false;
+    }
+
+    /// Há um microprograma em andamento.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Continua o microprograma até o bit E ou, com `stop_at_m`, até passar por uma
+    /// instrução com o bit M (o ponto em que o EE faz as transferências com interlock).
+    pub fn resume(&mut self, io: &mut VuIo, stop_at_m: bool) {
+        self.exec(io, stop_at_m, u64::MAX);
+    }
+
+    /// Espera de uma transferência com interlock (`qmfc2.i`, `ctc2.i`...): o VU0 anda até
+    /// passar pelo próximo bit M (ou terminar).
+    pub fn sync_m(&mut self, io: &mut VuIo) {
+        self.resume(io, true);
+    }
+
+    /// Acompanha o EE: roda o microprograma em andamento pelos ciclos que o EE andou
+    /// desde a última vez (`ee_cycles` é o contador de ciclos do EE).
+    pub fn follow(&mut self, io: &mut VuIo, ee_cycles: u64) {
+        let delta = ee_cycles.saturating_sub(self.ee_mark);
+        self.ee_mark = ee_cycles;
+        if self.running && delta > 0 {
+            let until = self.cycle.saturating_add(delta);
+            self.exec(io, false, until);
+        }
+    }
+
+    /// Executa até o bit E, até um bit M (`stop_at_m`) ou até o ciclo `until`.
+    fn exec(&mut self, io: &mut VuIo, stop_at_m: bool, until: u64) {
+        if !self.running {
+            return;
+        }
         for _ in 0..MAX_STEPS {
+            if self.cycle >= until {
+                return;
+            }
             let pc = self.pc & self.code_mask & !7;
             let at = |o: u32| {
                 let b = (o & self.code_mask) as usize;
@@ -316,20 +378,31 @@ impl Vu {
             let upper = at(pc + 4);
             self.steps += 1;
             let mut next = pc.wrapping_add(8);
-            if let Some(t) = branch.take() {
+            if let Some(t) = self.branch.take() {
                 next = t;
             }
             let taken = self.step(upper, lower, pc, io);
             if let Some(t) = taken {
-                branch = Some(t & self.code_mask);
+                self.branch = Some(t & self.code_mask);
             }
             self.pc = next & self.code_mask;
-            if ending {
+            if self.ending {
+                self.running = false;
+                self.ending = false;
                 return;
             }
             if upper & (1 << 30) != 0 {
-                ending = true;
+                self.ending = true;
             }
+            if stop_at_m && upper & (1 << 29) != 0 {
+                return;
+            }
+        }
+        if until == u64::MAX {
+            // Laço sem fim esperando algo que nunca vem: desiste.
+            self.running = false;
+            self.branch = None;
+            self.ending = false;
         }
     }
 

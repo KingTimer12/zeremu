@@ -322,10 +322,14 @@ impl Cpu {
             0x10 => return self.cop0_op(op, pc, bus),
             0x12 => return self.cop2_op(op, pc, bus),
             0x36 => {
+                bus.vu0_follow(&mut self.vu0, self.cycles);
                 let v = bus.read128(ea & !15);
                 self.vu0.set_vf_bits(rt, v);
             }
-            0x3E => bus.write128(ea & !15, self.vu0.vf_bits(rt)),
+            0x3E => {
+                bus.vu0_follow(&mut self.vu0, self.cycles);
+                bus.write128(ea & !15, self.vu0.vf_bits(rt));
+            }
             0x11 => return self.cop1_op(op, pc),
             0x14 => self.branch_likely(self.r(rs) == self.r(rt), op),
             0x15 => self.branch_likely(self.r(rs) != self.r(rt), op),
@@ -590,13 +594,25 @@ impl Cpu {
     /// COP2: movimentos entre o EE e o VU0 e as instruções macro do VU0.
     fn cop2_op(&mut self, op: Op, pc: u32, bus: &mut Bus) -> Result<(), Trap> {
         let (rt, rd) = (op.rt(), op.rd());
+        // Um microprograma do VU0 roda em paralelo: anda o que o EE andou.
+        bus.vu0_follow(&mut self.vu0, self.cycles);
+        // Com o bit I (interlock), a transferência espera o VU0 chegar a um bit M.
+        if matches!(op.rs(), 0x01 | 0x02 | 0x05 | 0x06) && op.0 & 1 != 0 {
+            bus.vu0_sync_m(&mut self.vu0);
+        }
         match op.rs() {
             0x01 => {
                 if rt != 0 {
                     self.gpr[rt] = self.vu0.vf_bits(rd);
                 }
             }
-            0x02 => self.set(rt, sext32(self.vu0.ctrl_read(rd))),
+            0x02 => {
+                if rd == 29 {
+                    // VPU_STAT: quem lê costuma esperar o VU0 parar.
+                    bus.vu0_finish(&mut self.vu0);
+                }
+                self.set(rt, sext32(self.vu0.ctrl_read(rd)));
+            }
             0x05 => self.vu0.set_vf_bits(rd, self.gpr[rt]),
             0x06 => {
                 let v = self.r32(rt);
@@ -607,18 +623,21 @@ impl Cpu {
                     self.vu0.ctrl_write(rd, v);
                 }
             }
-            // bc2f/bc2t: o VU0 nunca está rodando um micro programa
-            0x08 => match op.rt() {
-                0 => self.branch(true, op),
-                1 => self.branch(false, op),
-                2 => self.branch_likely(true, op),
-                3 => self.branch_likely(false, op),
-                _ => return Self::unimpl(pc, op),
-            },
+            // bc2f/bc2t: o EE espera o VU0 terminar, então ele nunca está rodando aqui.
+            0x08 => {
+                bus.vu0_finish(&mut self.vu0);
+                match op.rt() {
+                    0 => self.branch(true, op),
+                    1 => self.branch(false, op),
+                    2 => self.branch_likely(true, op),
+                    3 => self.branch_likely(false, op),
+                    _ => return Self::unimpl(pc, op),
+                }
+            }
             0x10..=0x1F => {
                 self.vu0_macro_skipped += 1;
                 if let Some(addr) = bus.vu0_macro(&mut self.vu0, op.0 & 0x01FF_FFFF) {
-                    bus.vu0_run(&mut self.vu0, addr);
+                    bus.vu0_call(&mut self.vu0, addr, self.cycles);
                 }
             }
             _ => return Self::unimpl(pc, op),

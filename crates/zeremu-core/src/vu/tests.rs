@@ -219,3 +219,56 @@ fn reading_a_busy_register_stalls_so_older_flags_become_visible() {
     assert_eq!(vu.vi[2], 1);
     assert_eq!(vu.vf[3][0], 4.0);
 }
+
+#[test]
+fn vu0_waits_on_m_bit_loop_until_the_ee_releases_it() {
+    // Como no Crash Twinsanity: o VU0 gira num laço com o bit M esperando vi1 <= 0; o EE
+    // carrega vf1, zera vi1 com `ctc2.i` e o VU0 segue para gravar vf1 na memória.
+    const M_BIT: u32 = 1 << 29;
+    let ibgtz_vi1_self = 0x5A00_0FFF;
+    let iaddiu_vi1_10 = 0x1001_080A;
+    let sqi_vf1_vi2 = 0x81E2_0B7D;
+    let c = code(&[
+        (NOP_U | M_BIT, ibgtz_vi1_self),
+        (NOP_U, NOP_L),
+        (NOP_U, iaddiu_vi1_10),
+        (NOP_U | E_BIT, sqi_vf1_vi2),
+        (NOP_U, NOP_L),
+    ]);
+    let mut data = vec![0u8; 0x1000];
+    let mut vu = Vu::new(0x1000, 0x1000);
+    vu.ctrl_write(1, 1);
+    vu.ctrl_write(2, 4);
+    let mut io = VuIo {
+        code: &c,
+        data: &mut data,
+        gs: None,
+        top: 0,
+        itop: 0,
+    };
+    vu.start(Some(0));
+    vu.resume(&mut io, true);
+    vu.follow(&mut io, 50);
+    assert!(vu.is_running(), "ainda esperando o EE");
+
+    let v = [1.0f32, 2.0, 3.0, 4.0]
+        .iter()
+        .rev()
+        .fold(0u128, |acc, x| (acc << 32) | u128::from(x.to_bits()));
+    vu.set_vf_bits(1, v);
+    vu.sync_m(&mut io);
+    vu.ctrl_write(1, 0);
+    vu.follow(&mut io, 100);
+
+    assert!(!vu.is_running());
+    assert_eq!(vu.vi[1], 10);
+    assert_eq!(
+        [
+            word(&data, 16),
+            word(&data, 17),
+            word(&data, 18),
+            word(&data, 19)
+        ],
+        [1.0, 2.0, 3.0, 4.0]
+    );
+}
